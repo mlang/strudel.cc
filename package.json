@@ -1,0 +1,12 @@
+{
+  "name": "@mlang/strudel.cc",
+  "version": "1.0.0",
+  "description": "Text User Interface for Strudel",
+  "keywords": [],
+  "author": "Mario Lang <mlang@blind.guru>",
+  "license": "ISC",
+  "type": "module",
+  "bin": { "strudel-tui": "./tui.mjs" },
+  "publishConfig": { "access": "public" },
+  "dependencies": { "blessed": "^0.1.81", "playwright": "^1.65.2" }
+}
