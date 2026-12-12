@@ -1,9 +1,9 @@
 # Strudel TUI REPL
 
 [Strudel](https://strudel.cc/) lets you make music by editing JavaScript
-patterns while they loop. This terminal interface was designed by and for blind
-musicians. You edit patterns, browse sounds, and control playback from the
-keyboard while Playwright runs the Strudel web REPL in the background.
+patterns while they loop. Built by and for blind musicians, this terminal
+interface uses browser automation to make Strudel accessible without its
+visual web interface. It’s also for anyone who feels at home in a terminal.
 
 With Node.js installed and an internet connection to strudel.cc, run:
 
