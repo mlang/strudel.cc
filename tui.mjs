@@ -29,13 +29,18 @@ const fields = [
   ['matching', 'Report matching brackets', false],
   ['complete', 'Tab completes function names', true],
   ['logRows', 'Log height (rows)', 5],
+  ['analysisHz', 'Analysis updates per second (0–20)', 4],
   ['zen', 'Zen mode (hide log and hints)', false],
 ];
 
 const defaults = Object.fromEntries(fields.map(([key, , value]) => [key, value]));
 
 function minimumFor(key) {
-  return key === 'logRows' ? 0 : 1;
+  return key === 'logRows' || key === 'analysisHz' ? 0 : 1;
+}
+
+function maximumFor(key) {
+  return key === 'analysisHz' ? 20 : Number.MAX_SAFE_INTEGER;
 }
 
 function validate(input) {
@@ -44,6 +49,7 @@ function validate(input) {
     let value = input[key] ?? fallback;
     if (typeof fallback === 'number') {
       if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+      if (value > maximumFor(key)) throw new Error(`${label} cannot exceed ${maximumFor(key)}.`);
       const minimum = minimumFor(key);
       if (!Number.isSafeInteger(value) || value < minimum) {
         throw new Error(`${label} must be a whole number of at least ${minimum}.`);
@@ -166,6 +172,17 @@ function controlStrip(values, selected, width) {
   return { text: strip.slice(left, left + width), cursorX: valueStart - left };
 }
 
+function formatAnalysis(readings) {
+  // Reserve space for -100.0 as well as silence and positive readings.
+  const db = value => (value ? (20 * Math.log10(value)).toFixed(1) : '-inf').padStart(6);
+  let idWidth = 8;
+  for (const { id } of readings) idWidth = Math.max(idWidth, id.length);
+  return readings.map(({ id, peak, rms, max }) => {
+    const label = id.replace(/[\x00-\x1f\x7f-\x9f]/g, '').padEnd(idWidth);
+    return `${label}  Peak ${db(peak)}  RMS ${db(rms)}  Max ${db(max)} dBFS${max >= 1 ? ' OVER' : ''}`;
+  });
+}
+
 async function replaceCode(page, source) {
   await page.locator('.cm-content').first().click();
   await page.keyboard.press('Control+a');
@@ -199,7 +216,7 @@ async function renderWav(page, source, settings, prebakeScript) {
   return file;
 }
 
-async function connectStrudel(browser, onLog, config) {
+async function connectStrudel(browser, config, { onLog, onAnalysis, analysisHz }) {
   const page = await browser.newPage();
   await configurePage(page, config);
   await page.exposeFunction('tuiAppendLog', onLog);
@@ -217,7 +234,93 @@ async function connectStrudel(browser, onLog, config) {
   await cm.waitFor();
   page.setDefaultTimeout(3000);
 
+  let setRate;
+  if (config.audioEngineTarget === 'webaudio') {
+    await page.exposeFunction('tuiAnalysis', readings => onAnalysis(browser, readings));
+    setRate = await page.evaluateHandle(rate => {
+      let pattern, cycle, hadReadings = false;
+      const meters = new Map();
+      let progress = 0;
+
+      function sample() {
+        const current = window.getIsStarted?.() && window.getPattern?.();
+        if (pattern !== current) {
+          pattern = current;
+          cycle = undefined;
+          meters.clear();
+        }
+        if (!pattern || typeof window.getAnalyzerData !== 'function') return;
+
+        // SuperDough retains analyser IDs across evaluations. Discover IDs from
+        // the playing pattern, keeping them through rests until it changes.
+        if (window.analysers && !Object.keys(window.analysers).length) return;
+        const now = Math.floor(window.getTime());
+        if (now !== cycle) {
+          cycle = now;
+          for (const event of pattern.queryArc(now, now + 1)) {
+            const id = event.value?.analyze;
+            if (id && !meters.has(String(id))) {
+              meters.set(String(id), { peak: 0, max: 0, power: 0, count: 0 });
+            }
+          }
+        }
+        for (const [id, meter] of meters) {
+          const samples = window.getAnalyzerData('time', id);
+          if (!samples) continue;
+          let peak = meter.peak, power = meter.power;
+          for (let i = 0; i < samples.length; i++) {
+            const value = samples[i];
+            peak = Math.max(peak, Math.abs(value));
+            power += value * value;
+          }
+          meter.peak = peak;
+          meter.power = power;
+          meter.count += samples.length;
+        }
+      }
+
+      // Sample at 20 Hz even at lower display rates to catch short peaks.
+      setInterval(() => {
+        if (!rate) return;
+        try {
+          sample();
+        } catch {
+          // Metering is optional. A failed pattern query must not stop playback.
+          meters.clear();
+        }
+        progress += rate;
+        if (progress < 20) return;
+        progress -= 20;
+        const readings = [];
+        for (const [id, meter] of meters) {
+          if (!meter.count) continue;
+          meter.max = Math.max(meter.max, meter.peak);
+          const rms = Math.sqrt(meter.power / meter.count);
+          readings.push({ id, peak: meter.peak, rms, max: meter.max });
+          meter.peak = meter.power = meter.count = 0;
+        }
+        if (readings.length || hadReadings) void window.tuiAnalysis(readings);
+        hadReadings = readings.length > 0;
+      }, 50);
+
+      return next => {
+        rate = next;
+        progress = 0;
+        if (!rate) {
+          meters.clear();
+          cycle = undefined;
+          hadReadings = false;
+          return window.tuiAnalysis([]);
+        }
+      };
+    }, analysisHz);
+  }
+
   return {
+    setAnalysisRate(rate) {
+      return setRate?.evaluate((update, hz) => update(hz), rate);
+    },
+
     async play(source) {
       await replaceCode(page, source);
       await page.keyboard.press('Control+Enter');
@@ -517,7 +620,9 @@ async function main() {
       }
       screen?.render();
     }
-    let strudel = await connectStrudel(browser, appendLog, live);
+    let strudel = await connectStrudel(browser, live, {
+      onLog: appendLog, onAnalysis: updateAnalysis, analysisHz: settings.analysisHz,
+    });
     let patternContext = await browser.newContext();
     screen = blessed.screen({
       smartCSR: true, dockBorders: true, ignoreDockContrast: true, title: 'Strudel',
@@ -552,6 +657,7 @@ async function main() {
     let draft = { path: file, savedSource: editor.getText() };
 
     const controls = createPane(' Live controls ', { height: controlRows, keys: true, hidden: true });
+    const analysis = createPane(' Analysis ', { hidden: true });
     const log = createPane(' Strudel log | PgUp/PgDn ', { height: settings.logRows + 2 });
 
     function createPicker(toggleKey, cancel) {
@@ -608,6 +714,15 @@ async function main() {
       parent: screen, bottom: 0, height: 1, style: { inverse: true },
     });
 
+    let analysisLines = [];
+    function updateAnalysis(source, readings) {
+      if (source !== browser || quitting || !playing || !Array.isArray(readings)) return;
+      const lines = formatAnalysis(readings);
+      if (lines.length === analysisLines.length && lines.every((line, i) => line === analysisLines[i])) return;
+      analysisLines = lines;
+      screen.render();
+    }
+
     let visibleLogRows = 0;
     let playing = false;
     let values = [], selected = 0, controlCursorX = 0;
@@ -618,10 +733,22 @@ async function main() {
     screen.on('prerender', () => {
       const liveRows = controls.hidden ? 0 : controlRows - 1;
       const logBorderRows = log.iheight - 1;
-      const available = screen.height - footerRows - liveRows - minEditorRows - logBorderRows;
+      const space = screen.height - footerRows - liveRows - minEditorRows;
+      const count = clamp(space - 1, 0, analysisLines.length);
+      const analysisRows = count ? count + 1 : 0;
+      const available = space - analysisRows - logBorderRows;
       visibleLogRows = settings.zen ? 0 : clamp(available, 0, settings.logRows);
       const logSpace = visibleLogRows ? visibleLogRows + logBorderRows : 0;
-      controls.bottom = footerRows + logSpace;
+      analysis.bottom = footerRows + logSpace;
+      if (count) {
+        analysis.height = count + analysis.iheight;
+        const text = analysisLines.slice(0, count).join('\n');
+        if (analysis.content !== text) analysis.setText(text);
+        analysis.show();
+      } else {
+        analysis.hide();
+      }
+      controls.bottom = analysis.bottom + analysisRows;
       editorPane.bottom = controls.bottom + liveRows;
 
       if (visibleLogRows) {
@@ -726,6 +853,7 @@ async function main() {
     await strudel.watchError(onEvalError);
 
     async function refreshControls(index = selected) {
+      if (!playing) analysisLines = [];
       values = playing ? await strudel.values() : [];
       if (values.length) {
         selected = clamp(index, 0, values.length - 1);
@@ -764,7 +892,9 @@ async function main() {
     async function restartRepl(device, config, persist) {
       const next = await launchBrowser(device);
       try {
-        const repl = await connectStrudel(next, appendLog, config);
+        const repl = await connectStrudel(next, config, {
+          onLog: appendLog, onAnalysis: updateAnalysis, analysisHz: persist.analysisHz,
+        });
         const context = await next.newContext();
         await repl.watchError(message => {
           if (browser === next) onEvalError(message);
@@ -846,7 +976,7 @@ async function main() {
       } else if (typeof fallback === 'boolean' && adjust) {
         menu.values[id] = !value;
       } else if (typeof fallback === 'number' && adjust) {
-        menu.values[id] = Math.max(minimumFor(id), Number(value) + step);
+        menu.values[id] = clamp(Number(value) + step, minimumFor(id), maximumFor(id));
       } else if (!choices && typeof fallback !== 'boolean') {
         if (key.name === 'backspace') menu.values[id] = String(value).slice(0, -1);
         else if (key.name === 'delete') menu.values[id] = '';
@@ -870,7 +1000,10 @@ async function main() {
           const config = await liveSettings(candidate);
           const restart = menu.device !== output || !isDeepStrictEqual(config, live);
           if (restart) await restartRepl(menu.device, config, candidate);
-          else await saveSettings(candidate);
+          else {
+            await saveSettings(candidate);
+            if (candidate.analysisHz !== settings.analysisHz) await strudel.setAnalysisRate(candidate.analysisHz);
+          }
           settings = candidate;
           editor.setOptions(candidate);
           menu.busy = false;

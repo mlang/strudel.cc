@@ -123,6 +123,26 @@ return to the editor. **F6** stops playback and hides the controls. The next
 **F5** starts the sliders at the values in your draft. To keep an adjustment
 for playback, saving, or export, edit the slider's starting value in the draft.
 
+## Monitor levels with .analyze()
+
+Give each part you want to meter an ID and press **F5**.
+
+```js
+$: s("bd sd").analyze(1)
+$: note("c2 g2").s("sawtooth").analyze(2)
+```
+
+The read-only **Analysis** pane shows one line per ID as Strudel starts
+sending audio to it. Parts with the same ID share a meter. The pane leaves
+keyboard focus where it is. **F6** or playing a pattern without analysers
+hides it.
+
+Each line shows the recent peak, RMS (average signal level), and maximum
+observed peak since evaluation, in dBFS. **OVER** means a sample reached
+or exceeded 0 dBFS. Readings update up to four times a second by default. These are
+snapshots of the analysed parts and can miss brief peaks. They measure
+Web Audio before the final mix.
+
 ## Open local and web patterns with F7
 
 Press **F7** to open **Patterns**. The picker starts on the Community Bakery's
@@ -233,6 +253,9 @@ changes alone keep playback running.
   footer. It counts nested pairs, including brackets in strings and comments.
 - **Tab indentation** inserts two spaces. **Tab completes function names**
   takes precedence when the cursor follows a partial name.
+- **Analysis updates per second** defaults to 4. Choose a whole number from
+  1 to 20, or 0 to turn metering off. Saving a new rate takes effect during
+  playback. The meter samples at 20 Hz whenever enabled.
 - **Log height (rows)** defaults to 5. Type a number or use **Left** and
   **Right** to adjust it. Set it to 0 to hide the log and keep the shortcut
   hints. The log shrinks when space is tight and grows back as space allows.
