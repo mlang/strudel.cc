@@ -188,32 +188,6 @@ async function replaceCode(page, source) {
   else await page.keyboard.press('Backspace');
 }
 
-// Export stops the web REPL's scheduler, so render in a separate browser context.
-async function renderWav(page, source, settings, prebakeScript) {
-  if (prebakeScript !== undefined) await configurePage(page, { prebakeScript });
-  await page.goto(origin, { waitUntil: 'domcontentloaded' });
-  await replaceCode(page, source);
-  await page.getByRole('button', { name: 'export', exact: true }).click();
-  const [, start, end, rate, voices, orbits] = settings;
-  for (const [index, value] of [start, end, rate, voices].entries()) {
-    await page.getByRole('spinbutton').nth(index).fill(value);
-  }
-  await page.getByRole('checkbox', { name: 'Multi Channel Orbits' }).setChecked(orbits === 'On');
-  const error = page.locator(`${replSelector} > ${errorSelector}`);
-  const renderTimeout = { timeout: 300_000 };
-  const [download] = await Promise.all([
-    Promise.race([
-      page.waitForEvent('download', renderTimeout),
-      page.waitForEvent('pageerror', renderTimeout).then(err => { throw err; }),
-      error.waitFor(renderTimeout).then(async () => { throw new Error(await error.innerText()); }),
-    ]),
-    page.getByRole('button', { name: 'Export to WAV' }).click(),
-  ]);
-  const file = await download.path();
-  if (await error.isVisible()) throw new Error(await error.innerText());
-  return file;
-}
-
 // Runs in the REPL page. The returned function changes the reporting rate.
 function installAnalysis(rate) {
   let pattern, cycle, hadReadings = false;
@@ -373,6 +347,44 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onP
 
     async nudge(index, key) {
       if (index < await sliders.count()) await sliders.nth(index).press(key);
+    },
+
+    renderWav(source, settings, signal, save) {
+      // Export stops the REPL scheduler, so use a separate browser context.
+      return withPage(browser, async renderPage => {
+        signal.throwIfAborted();
+        const cancel = () => void renderPage.close().catch(() => {});
+        signal.addEventListener('abort', cancel);
+        try {
+          const { prebakeScript } = config;
+          if (prebakeScript !== undefined) await configurePage(renderPage, { prebakeScript });
+          await renderPage.goto(origin, { waitUntil: 'domcontentloaded' });
+          await replaceCode(renderPage, source);
+          await renderPage.getByRole('button', { name: 'export', exact: true }).click();
+          const [, start, end, rate, voices, orbits] = settings;
+          for (const [index, value] of [start, end, rate, voices].entries()) {
+            await renderPage.getByRole('spinbutton').nth(index).fill(value);
+          }
+          await renderPage.getByRole('checkbox', { name: 'Multi Channel Orbits' }).setChecked(orbits === 'On');
+          const error = renderPage.locator(`${replSelector} > ${errorSelector}`);
+          const renderTimeout = { timeout: 300_000 };
+          const [download] = await Promise.all([
+            Promise.race([
+              renderPage.waitForEvent('download', renderTimeout),
+              renderPage.waitForEvent('pageerror', renderTimeout).then(err => { throw err; }),
+              error.waitFor(renderTimeout).then(async () => { throw new Error(await error.innerText()); }),
+            ]),
+            renderPage.getByRole('button', { name: 'Export to WAV' }).click(),
+          ]);
+          const wav = await download.path();
+          if (await error.isVisible()) throw new Error(await error.innerText());
+          signal.throwIfAborted();
+          // Playwright deletes downloads when the context closes.
+          return await save(wav);
+        } finally {
+          signal.removeEventListener('abort', cancel);
+        }
+      });
     },
 
     async soundCatalog() {
@@ -1452,7 +1464,7 @@ async function main() {
       }
       if (view?.shortcuts) return view.shortcuts(f5);
       if (view === exportView && view.menu.saving) return ' Saving WAV | F6 Stop playback';
-      if (view === exportView) return view.menu.busy
+      if (view === exportView) return view.menu.rendering
         ? ' Esc Cancel | F6 Stop playback'
         : ' Tab or ↑/↓ Field | Type to replace | Space Toggle | Enter Export | Esc Cancel';
       if (settings.zen) return '';
@@ -1716,25 +1728,23 @@ async function main() {
       if (!+fields[3]) return 'Sample rate must be positive.';
       if (!+fields[4]) return 'Maximum polyphony must be positive.';
 
-      menu.busy = true;
+      menu.rendering = new AbortController();
       menu.message = 'Rendering WAV…';
       screen.render();
       try {
-        menu.page = await browser.newPage();
-        if (exportView.menu !== menu) return;
-        const wav = await renderWav(menu.page, source, fields, live.prebakeScript);
-        if (exportView.menu !== menu || quitting) return;
-        menu.message = 'Saving WAV…';
-        menu.saving = saveNewFile(fields[0], dest => copyFile(wav, dest, constants.COPYFILE_EXCL));
-        screen.render();
-        const path = await menu.saving;
-        if (!quitting) closeExport(`Exported ${path}`);
+        const path = await strudel.renderWav(source, fields, menu.rendering.signal, wav => {
+          if (exportView.menu !== menu || quitting) return;
+          menu.message = 'Saving WAV…';
+          menu.saving = saveNewFile(fields[0], dest => copyFile(wav, dest, constants.COPYFILE_EXCL));
+          screen.render();
+          return menu.saving;
+        });
+        if (path && !quitting) closeExport(`Exported ${path}`);
       } catch (err) {
         return `Export failed. ${errorLine(err)}`;
       } finally {
-        await menu.page?.close().catch(() => {});
         menu.saving = undefined;
-        menu.busy = false;
+        menu.rendering = undefined;
       }
     }
 
@@ -1743,10 +1753,10 @@ async function main() {
       if (!menu || menu.saving) return;
       if (key.name === 'escape') {
         closeExport('Export cancelled.');
-        await menu.page?.close().catch(() => {});
+        menu.rendering?.abort();
         return;
       }
-      if (menu.busy || key.meta) return;
+      if (menu.rendering || key.meta) return;
       const { fields, index, offset } = menu;
       const value = fields[index];
       if (key.name === 'enter') {
