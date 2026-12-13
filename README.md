@@ -38,12 +38,26 @@ Use the arrow keys to move inside the quotes. Change `bd sd` to
 between the drums. You can keep editing while you listen. Strudel keeps
 playing the previous version until you press **F5** to send your changes.
 
+The footer shows **F5 Play** while stopped and **F5 Reload** while Strudel
+is running. If a reload fails and the previous pattern keeps playing,
+the error line starts with **Still playing**.
+
 Press **F6** to stop. **Ctrl-S** saves the draft to disk. You can play
-without saving and save without playing. When you're done, save any changes
-you want to keep before pressing **Ctrl-C** to quit.
+without saving and save without playing.
 
 If something goes wrong, check the status line and the Strudel log below
 the editor. **Page Up** and **Page Down** scroll through the log.
+
+## Quit with F12 or Ctrl-Q
+
+Press **F12** or **Ctrl-Q** from any view. If playback is stopped and
+your draft is unchanged, the TUI exits immediately.
+
+During playback, choose **Quit** or **Cancel**. If the draft has unsaved
+changes, the choices are **Save and quit**, **Discard and quit**, and
+**Cancel**. Use the arrow keys and **Enter** to confirm, or **Esc** to
+return to your previous view. Playback continues while you decide.
+**F6** still stops it.
 
 ## Cut and paste in the editor
 
@@ -62,6 +76,13 @@ the editor. **Page Up** and **Page Down** scroll through the log.
 
 The editor keeps cut text for the session, separate from the system clipboard.
 
+## Moving between views
+
+Function keys open views. Press **Esc** to go back one level, keeping your
+place in the previous view. Pressing the same function key again leaves
+the view open. For example, press **F2** for sounds, **F10** for settings,
+then **Esc** to return to sounds with your filter intact.
+
 ## Look up a function with F1 and Tab
 
 When you encounter a function you don't recognize, move the cursor onto
@@ -72,20 +93,50 @@ selected line.
 Press **Tab** to go from the documentation to the function index. **F1** opens
 the index directly if there's no known name at the cursor. Type `slow` to filter
 the list, choose an entry with **Up** or **Down**, and press **Enter** to read
-it. The index also finds aliases such as `sparsity` for `slow`. **Esc** or
-**F1** returns you to your previous position.
+it. The index also finds aliases such as `sparsity` for `slow`. **Esc**
+returns you to your previous position.
 The reference loads from strudel.cc on first use and stays available for
 the session.
 
-Back in the editor, try adding `.slow(2)` to the end of the starter pattern
-and pressing **F5**. You'll hear the same rhythm stretched over two cycles.
+### Try a reference example
+
+Move to a numbered example or any line of its code. Copy and playback
+apply to the whole example, even when it wraps across several lines.
+
+- **Alt-W** copies the example. Press **Esc** until you reach your draft and
+  **Ctrl-Y** to insert it at the cursor. Examples and cuts share the same
+  session clipboard.
+- **Enter** starts editing on the selected line, or the first line if you
+  selected the heading. **Esc** returns to browsing. Reopen an example
+  in the same reference to resume at your last cursor position, even
+  after browsing other functions with **Tab**.
+- **F5** plays the example or reloads your edits. It replaces whatever is
+  playing. Leaving the reference keeps the music going. Press **F6** to
+  stop or **F5** in the main editor to play your draft again.
+
+While editing, press **F1** to look up a function. Each lookup starts with
+the original examples, even if you look up the same function again.
+Closing a lookup discards its edits and returns you to the previous
+view with its edits intact. Use **Alt-W** before closing to keep a copy.
+
+While editing, **Tab** completes names and **F2** inserts a sound or bank.
+If you play an example with sliders, press **F4** for live controls.
+**F5** there reloads the selected example, even if you never entered edit
+mode. **F8** exports the selected or edited example. Choosing a pattern
+with **F7** leaves the reference and opens that pattern as your main draft.
+
+### Complete a function name
 
 In the editor, type a partial name such as `slo`, press **Tab**, and
 choose a function or alias. **Enter** completes the name and
 **Esc** leaves the draft unchanged.
-You can turn off **Tab completes function names** in **F10 Settings**.
+You can turn off **Tab completes function names** in **F10 Setup**.
 
 ## Browse available sounds with F2
+
+The picker title shows where **Enter** will insert the sound or bank.
+**F2** targets the innermost open editor. When browsing a reference from
+your draft, press **Enter** on an example before **F2** to insert there.
 
 To try a new sound, put the cursor between the quotes in `s("")` and press
 **F2**. Type `_bd` to find a bass drum. Use **Up** and **Down** to select a
@@ -108,7 +159,7 @@ s("bd hh sd hh").bank("rolandtr808")
 ```
 
 In either list, **Backspace** edits the filter and **Page Up** and
-**Page Down** move by page. **Esc** or **F2** closes the picker without
+**Page Down** move by page. **Esc** closes the picker without
 inserting anything.
 
 ## Adjust live controls with F4
@@ -118,8 +169,8 @@ It starts at 0.5, ranges from 0 to 1, and changes in steps of 0.01.
 
 After playing a pattern containing sliders with **F5**, press **F4** to
 move to **Live controls**. Use **Up** and **Down** to choose a slider and
-**Left** and **Right** to adjust it as you listen. Press **F4** again to
-return to the editor. **F6** stops playback and hides the controls. The next
+**Left** and **Right** to adjust it as you listen. Press **Esc** to
+return to the previous view. **F6** stops playback and hides the controls. The next
 **F5** starts the sliders at the values in your draft. To keep an adjustment
 for playback, saving, or export, edit the slider's starting value in the draft.
 
@@ -154,7 +205,7 @@ Type part of a filename to filter the list.
 Use **Up** and **Down** to browse. On web tabs, type a title, author, or tag to
 filter the current page. **Backspace** edits the filter. **Page Up** and
 **Page Down** change pages. To keep following the drum example, press
-**Esc** or **F7** to return to your draft.
+**Esc** to return to your draft.
 
 To try a pattern instead, press **Enter** to open it. If you have unsaved edits,
 you can save them, discard them, or cancel. By default you can read the code
@@ -187,14 +238,14 @@ to export cycles 2, 3, and 4. Type to replace a value or use **Left** and
 starts the export, **Esc** cancels the form or a render in progress, and
 **F6** stops live playback.
 
-## F10 Settings
+## F10 Setup
 
 Move between settings with **Up** and **Down** or **Tab**. Each row includes its
 name and current value. Use **Left** and **Right** or **Space** to change a
 choice. Type to replace a number or the prebake path. **Backspace** removes the
 last character and **Delete** clears the field.
 
-**Enter** saves all changes. **Esc** or **F10** cancels them. To reset the
+**Enter** saves all changes. **Esc** cancels them. To reset the
 settings, move to **Restore defaults**, press **Space**, then **Enter**.
 Preferences are stored in `$XDG_CONFIG_HOME/strudel.cc/settings.json`,
 normally `~/.config/strudel.cc/settings.json`.

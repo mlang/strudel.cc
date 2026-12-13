@@ -1,19 +1,9 @@
 const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
 
-const defaultOptions = {
-  lineNumbers: false,
-  closeBrackets: false,
-  tabIndent: true,
-  wrap: false,
-  highlight: false,
-  matching: false,
-  complete: true,
-};
-
 const pairs = new Map([ ['(', ')'], ['[', ']'], ['{', '}'] ]);
 
 // Return logical coordinates, even when the matching bracket is off screen.
-export function bracketHint(lines, row, col) {
+function bracketHint(lines, row, col) {
   const brackets = '()[]{}';
   const line = lines[row];
 
@@ -40,14 +30,13 @@ export function bracketHint(lines, row, col) {
   return `Unmatched ${from}`;
 }
 
-// No Blessed dependency here: the view can be tested with ordinary strings.
-export function editorView(lines, row, col, width, height, options, top, left) {
+function editorView(lines, row, col, width, height, options, top, left) {
   const gutter = options.lineNumbers ? String(lines.length).length + 1 : 0;
   width = Math.max(1, width - gutter);
   height = Math.max(1, height);
 
   const wrap = options.wrap;
-  left = wrap ? 0 : Math.max(col - width + 1, Math.min(left, col));
+  left = wrap ? 0 : clamp(left, col - width + 1, col);
 
   const span = i => {
     if (!wrap) return 1;
@@ -61,7 +50,7 @@ export function editorView(lines, row, col, width, height, options, top, left) {
     for (let i = 0; i < row; i++) cursor += span(i);
   }
 
-  top = Math.max(cursor - height + 1, Math.min(top, cursor));
+  top = clamp(top, cursor - height + 1, cursor);
   let first = wrap ? 0 : top;
   let offset = 0;
 
@@ -92,24 +81,23 @@ export function editorView(lines, row, col, width, height, options, top, left) {
 
 export class TerminalEditor {
   #pane;
-  #options = { ...defaultOptions };
+  #settings;
   #onComplete;
-  #lines = [''];
-  #row = 0;
-  #col = 0;
-  #goalCol = null;
-  #top = 0;
-  #left = 0;
+  #lines;
+  #row;
+  #col;
+  #goalCol;
   #view;
-  #mark = null;
-  #killBuffer = '';
-  #lastWasKill = false;
+  #mark;
+  #killBuffer;
+  #lastWasKill;
 
-  constructor(pane, { text = '', settings = {}, onComplete } = {}) {
+  constructor(pane, { settings, killBuffer, onComplete }, text, position) {
     this.#pane = pane;
+    this.#killBuffer = killBuffer;
     this.#onComplete = onComplete;
-    this.setOptions(settings);
-    this.setText(text);
+    this.#settings = settings;
+    this.setText(text, position);
     pane.on('keypress', this.#onKeypress);
   }
 
@@ -118,21 +106,20 @@ export class TerminalEditor {
     this.#pane.removeListener('keypress', this.#onKeypress);
   }
 
-  setOptions(settings) {
-    for (const key of Object.keys(defaultOptions)) {
-      if (Object.hasOwn(settings, key)) this.#options[key] = settings[key];
-    }
-  }
-
   getText() {
     return this.#lines.join('\n');
   }
 
-  setText(text) {
+  cursor() {
+    return { row: this.#row, col: this.#col };
+  }
+
+  setText(text, { row = 0, col = 0, top = 0 } = {}) {
     this.#lines = text.replace(/\r\n/g, '\n').split('\n');
-    this.#row = this.#col = this.#top = this.#left = 0;
+    this.#row = clamp(row, 0, this.#lines.length - 1);
+    this.#col = clamp(col, 0, this.#lines[this.#row].length);
+    this.#view = { top, left: 0 };
     this.#goalCol = null;
-    this.#view = undefined;
     this.#mark = null;
     this.#lastWasKill = false;
   }
@@ -183,20 +170,25 @@ export class TerminalEditor {
     this.insertText(name);
   }
 
-  matchingHint() {
-    return this.#options.matching ? bracketHint(this.#lines, this.#row, this.#col) : '';
+  hint() {
+    if (this.#mark) {
+      return `Mark at line ${this.#mark.row + 1}, column ${this.#mark.col + 1}. Ctrl-W cuts the region.`;
+    }
+    return this.#settings.matching ? bracketHint(this.#lines, this.#row, this.#col) : '';
   }
 
   // Call after layout in the screen's prerender handler.
-  paint() {
+  // Surrounding rows scroll with the editable text but stay outside the buffer.
+  paint(context) {
     const pane = this.#pane;
+    const lines = context ? [...context.before, ...this.#lines, ...context.after] : this.#lines;
+    const row = this.#row + (context?.before.length ?? 0);
+    // Inline code follows the reference layout, regardless of the draft settings.
+    const options = context ? { ...this.#settings, wrap: true, lineNumbers: false } : this.#settings;
     this.#view = editorView(
-      this.#lines, this.#row, this.#col,
-      pane.width - pane.iwidth, pane.height - pane.iheight,
-      this.#options, this.#top, this.#left,
+      lines, row, this.#col, context?.width ?? (pane.width - pane.iwidth), pane.height - pane.iheight,
+      options, this.#view.top, this.#view.left,
     );
-    this.#top = this.#view.top;
-    this.#left = this.#view.left;
     if (pane.content !== this.#view.text) pane.setContent(this.#view.text);
   }
 
@@ -204,7 +196,7 @@ export class TerminalEditor {
   placeCursor() {
     const pane = this.#pane;
     const { program } = pane.screen;
-    if (!pane.lpos || !this.#view) {
+    if (!pane.lpos) {
       program.hideCursor();
       return;
     }
@@ -213,11 +205,6 @@ export class TerminalEditor {
       pane.lpos.xi + pane.ileft + this.#view.x,
     );
     program.showCursor();
-  }
-
-  markHint() {
-    if (!this.#mark) return '';
-    return `Mark at line ${this.#mark.row + 1}, column ${this.#mark.col + 1}. Ctrl-W cuts the region.`;
   }
 
   #kill(row, col) {
@@ -236,8 +223,8 @@ export class TerminalEditor {
     if (!text) return;
 
     this.#lines.splice(this.#row, lines.length, before + after);
-    const previous = this.#lastWasKill ? this.#killBuffer : '';
-    this.#killBuffer = backward ? text + previous : previous + text;
+    const previous = this.#lastWasKill ? this.#killBuffer.text : '';
+    this.#killBuffer.text = backward ? text + previous : previous + text;
     this.#lastWasKill = true;
   }
 
@@ -251,7 +238,6 @@ export class TerminalEditor {
   }
 
   #onKeypress = (ch, key) => {
-    if (!key) return;
     const line = this.#lines[this.#row];
     const render = () => this.#pane.screen.render();
     let name = key.name;
@@ -274,13 +260,13 @@ export class TerminalEditor {
     this.#lastWasKill = false;
     // Blessed reports the NUL sent by Ctrl-Space as Ctrl-backtick.
     if (key.sequence === '\x00') {
-      this.#mark = { row: this.#row, col: this.#col };
+      this.#mark = this.cursor();
       return render();
     }
     if (key.meta) return;
     if (key.ctrl) {
-      if (name === 'y' && this.#killBuffer) {
-        this.insertText(this.#killBuffer);
+      if (name === 'y' && this.#killBuffer.text) {
+        this.insertText(this.#killBuffer.text);
         return render();
       }
       if (name !== 'd') return;
@@ -289,7 +275,7 @@ export class TerminalEditor {
     if (name === 'pageup' || name === 'pagedown') return;
     if (name === 'delete' || name === 'backspace') this.#mark = null;
 
-    if (name === 'tab' && this.#options.complete && this.#onComplete) {
+    if (name === 'tab' && this.#settings.complete) {
       const { left } = this.#wordRange();
       if (left) {
         this.#onComplete(left);
@@ -297,7 +283,7 @@ export class TerminalEditor {
       }
     }
 
-    if (this.#options.closeBrackets) {
+    if (this.#settings.closeBrackets) {
       if (pairs.has(ch)) {
         this.insertText(ch + pairs.get(ch));
         this.#col--;
@@ -372,7 +358,7 @@ export class TerminalEditor {
         break;
 
       default: {
-        const text = name === 'tab' ? (this.#options.tabIndent ? '  ' : '') : ch;
+        const text = name === 'tab' ? (this.#settings.tabIndent ? '  ' : '') : ch;
         if (!text || /[\x00-\x1f\x7f]/.test(text)) return;
         this.insertText(text);
       }

@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 import blessed from 'blessed';
 import { chromium } from 'playwright';
-import { existsSync, realpathSync } from 'node:fs';
 import { constants, copyFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import { dirname, join, parse, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -13,6 +11,13 @@ import { TerminalEditor } from './editor.mjs';
 
 const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'strudel.cc');
 const settingsPath = join(configDir, 'settings.json');
+
+const origin = 'https://strudel.cc';
+const timeout = 8000;
+const replSelector = 'astro-island[component-export="Repl"]';
+const errorSelector = 'div > div.text-background.bg-foreground.w-full';
+const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+const patternFeeds = ['Featured', 'Latest', 'Examples', 'Local'];
 
 const fields = [
   ['output', 'Audio output device', 'default'],
@@ -126,11 +131,6 @@ function audioOutputs() {
   return outputs;
 }
 
-const origin = 'https://strudel.cc';
-const timeout = 8000;
-const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
-const patternFeeds = ['Featured', 'Latest', 'Examples', 'Local'];
-
 async function saveNewFile(path, create) {
   const { dir, name, ext } = parse(path);
   for (let copy = 1; ; copy++) {
@@ -144,16 +144,15 @@ async function saveNewFile(path, create) {
   }
 }
 
-function shortcutLine(width, controlTarget) {
-  let tools = 'F1 help F2 sounds' + (controlTarget ? ` F4 ${controlTarget}` : '');
-  let patterns = 'F5 play F6 stop F7 patterns F8 WAV';
-  let settings = 'F10 Settings';
-  const remaining = () => width - tools.length - patterns.length - settings.length;
-  if (remaining() < 4) patterns = patterns.replace('patterns', 'pick');
-  if (remaining() < 4) tools = tools.replace('controls', 'ctrls');
-  const extras = ' ^S save ^C quit';
-  if (remaining() >= extras.length + 4) settings += extras;
-  const space = Math.max(2, remaining());
+function errorLine(err) {
+  return stripVTControlCharacters(String(err.message ?? err)).split(/[\r\n]/, 1)[0];
+}
+
+function shortcutLine(width, hasControls, f5) {
+  const tools = 'F1 Help F2 Sounds' + (hasControls ? ' F4 Sliders' : '');
+  const patterns = `${f5} F6 Stop F7 Open F8 WAV`;
+  const settings = 'F10 Setup';
+  const space = Math.max(2, width - tools.length - patterns.length - settings.length);
   return tools + ' '.repeat(Math.floor(space / 2)) + patterns + ' '.repeat(Math.ceil(space / 2)) + settings;
 }
 
@@ -201,7 +200,7 @@ async function renderWav(page, source, settings, prebakeScript) {
     await page.getByRole('spinbutton').nth(index).fill(value);
   }
   await page.getByRole('checkbox', { name: 'Multi Channel Orbits' }).setChecked(orbits === 'On');
-  const error = page.locator('astro-island[component-export="Repl"] > div > div.text-background.bg-foreground.w-full');
+  const error = page.locator(`${replSelector} > ${errorSelector}`);
   const renderTimeout = { timeout: 300_000 };
   const [download] = await Promise.all([
     Promise.race([
@@ -216,7 +215,82 @@ async function renderWav(page, source, settings, prebakeScript) {
   return file;
 }
 
-async function connectStrudel(browser, config, { onLog, onAnalysis, analysisHz }) {
+// Runs in the REPL page. The returned function changes the reporting rate.
+function installAnalysis(rate) {
+  let pattern, cycle, hadReadings = false;
+  const meters = new Map();
+  let progress = 0;
+
+  function sample() {
+    const current = window.getIsStarted?.() && window.getPattern?.();
+    if (pattern !== current) {
+      pattern = current;
+      cycle = undefined;
+      meters.clear();
+    }
+    if (!pattern || typeof window.getAnalyzerData !== 'function') return;
+
+    // SuperDough retains analyser IDs across evaluations. Discover IDs from
+    // the playing pattern, keeping them through rests until it changes.
+    if (window.analysers && !Object.keys(window.analysers).length) return;
+    const now = Math.floor(window.getTime());
+    if (now !== cycle) {
+      cycle = now;
+      for (const event of pattern.queryArc(now, now + 1)) {
+        const id = event.value?.analyze;
+        if (id && !meters.has(String(id))) {
+          meters.set(String(id), { peak: 0, max: 0, power: 0, count: 0 });
+        }
+      }
+    }
+    for (const [id, meter] of meters) {
+      const samples = window.getAnalyzerData('time', id);
+      if (!samples) continue;
+      for (const value of samples) {
+        meter.peak = Math.max(meter.peak, Math.abs(value));
+        meter.power += value * value;
+      }
+      meter.count += samples.length;
+    }
+  }
+
+  // Sample at 20 Hz even at lower display rates to catch short peaks.
+  setInterval(() => {
+    if (!rate) return;
+    try {
+      sample();
+    } catch {
+      // Metering is optional. A failed pattern query must not stop playback.
+      meters.clear();
+    }
+    progress += rate;
+    if (progress < 20) return;
+    progress -= 20;
+    const readings = [];
+    for (const [id, meter] of meters) {
+      if (!meter.count) continue;
+      meter.max = Math.max(meter.max, meter.peak);
+      const rms = Math.sqrt(meter.power / meter.count);
+      readings.push({ id, peak: meter.peak, rms, max: meter.max });
+      meter.peak = meter.power = meter.count = 0;
+    }
+    if (readings.length || hadReadings) void window.tuiAnalysis(readings);
+    hadReadings = readings.length > 0;
+  }, 50);
+
+  return next => {
+    rate = next;
+    progress = 0;
+    if (!rate) {
+      meters.clear();
+      cycle = undefined;
+      hadReadings = false;
+      return window.tuiAnalysis([]);
+    }
+  };
+}
+
+async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onPlaybackChange, analysisHz }) {
   const page = await browser.newPage();
   await configurePage(page, config);
   await page.exposeFunction('tuiAppendLog', onLog);
@@ -234,86 +308,43 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, analysisHz }
   await cm.waitFor();
   page.setDefaultTimeout(3000);
 
+  await page.exposeFunction('tuiSetEvalError', message => onError(browser, message));
+  await page.exposeFunction('tuiPlaybackChanged', started => onPlaybackChange(browser, started));
+  // The scheduler can change without a DOM update or audio metering.
+  // Direct reads and the timer share the same last observed state.
+  const readPlaying = await page.evaluateHandle(() => {
+    let started;
+    function read() {
+      started = window.getIsStarted?.() === true;
+      return started;
+    }
+    read();
+    setInterval(() => {
+      const previous = started;
+      if (read() !== previous) void window.tuiPlaybackChanged(started);
+    }, 100);
+    return read;
+  });
+  await page.locator(replSelector).evaluate((island, selector) => {
+    let previous;
+    function sync() {
+      const banner = island.querySelector(selector);
+      const message = banner?.getClientRects().length ? banner.innerText.trim() : '';
+      if (message === previous) return;
+      previous = message;
+      void window.tuiSetEvalError(message);
+    }
+    new MutationObserver(sync).observe(island, {
+      subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ['class', 'style', 'hidden'],
+    });
+    sync();
+  }, `:scope > ${errorSelector}`);
+
   let setRate;
   if (config.audioEngineTarget === 'webaudio') {
     await page.exposeFunction('tuiAnalysis', readings => onAnalysis(browser, readings));
-    setRate = await page.evaluateHandle(rate => {
-      let pattern, cycle, hadReadings = false;
-      const meters = new Map();
-      let progress = 0;
-
-      function sample() {
-        const current = window.getIsStarted?.() && window.getPattern?.();
-        if (pattern !== current) {
-          pattern = current;
-          cycle = undefined;
-          meters.clear();
-        }
-        if (!pattern || typeof window.getAnalyzerData !== 'function') return;
-
-        // SuperDough retains analyser IDs across evaluations. Discover IDs from
-        // the playing pattern, keeping them through rests until it changes.
-        if (window.analysers && !Object.keys(window.analysers).length) return;
-        const now = Math.floor(window.getTime());
-        if (now !== cycle) {
-          cycle = now;
-          for (const event of pattern.queryArc(now, now + 1)) {
-            const id = event.value?.analyze;
-            if (id && !meters.has(String(id))) {
-              meters.set(String(id), { peak: 0, max: 0, power: 0, count: 0 });
-            }
-          }
-        }
-        for (const [id, meter] of meters) {
-          const samples = window.getAnalyzerData('time', id);
-          if (!samples) continue;
-          let peak = meter.peak, power = meter.power;
-          for (let i = 0; i < samples.length; i++) {
-            const value = samples[i];
-            peak = Math.max(peak, Math.abs(value));
-            power += value * value;
-          }
-          meter.peak = peak;
-          meter.power = power;
-          meter.count += samples.length;
-        }
-      }
-
-      // Sample at 20 Hz even at lower display rates to catch short peaks.
-      setInterval(() => {
-        if (!rate) return;
-        try {
-          sample();
-        } catch {
-          // Metering is optional. A failed pattern query must not stop playback.
-          meters.clear();
-        }
-        progress += rate;
-        if (progress < 20) return;
-        progress -= 20;
-        const readings = [];
-        for (const [id, meter] of meters) {
-          if (!meter.count) continue;
-          meter.max = Math.max(meter.max, meter.peak);
-          const rms = Math.sqrt(meter.power / meter.count);
-          readings.push({ id, peak: meter.peak, rms, max: meter.max });
-          meter.peak = meter.power = meter.count = 0;
-        }
-        if (readings.length || hadReadings) void window.tuiAnalysis(readings);
-        hadReadings = readings.length > 0;
-      }, 50);
-
-      return next => {
-        rate = next;
-        progress = 0;
-        if (!rate) {
-          meters.clear();
-          cycle = undefined;
-          hadReadings = false;
-          return window.tuiAnalysis([]);
-        }
-      };
-    }, analysisHz);
+    setRate = await page.evaluateHandle(installAnalysis, analysisHz);
   }
 
   return {
@@ -334,8 +365,11 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, analysisHz }
       return true;
     },
 
-    values() {
-      return sliders.evaluateAll(inputs => inputs.map(input => input.value));
+    playback() {
+      return sliders.evaluateAll((inputs, read) => {
+        const playing = read();
+        return { playing, values: playing ? inputs.map(input => input.value) : [] };
+      }, readPlaying);
     },
 
     async nudge(index, key) {
@@ -368,26 +402,6 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, analysisHz }
       await soundsTab.locator(`button#${category}`).click();
       const row = soundRows.and(soundsTab.getByText(label, { exact: true }));
       await row.click({ delay: 350 });
-    },
-
-    async watchError(onChange) {
-      await page.exposeFunction('tuiSetEvalError', onChange);
-      await page.locator('astro-island[component-export="Repl"]').evaluate(island => {
-        const selector = ':scope > div > div.text-background.bg-foreground.w-full';
-        let previous;
-        function sync() {
-          const banner = island.querySelector(selector);
-          const message = banner?.getClientRects().length ? banner.innerText.trim() : '';
-          if (message === previous) return;
-          previous = message;
-          void window.tuiSetEvalError(message);
-        }
-        new MutationObserver(sync).observe(island, {
-          subtree: true, childList: true, characterData: true,
-          attributes: true, attributeFilter: ['class', 'style', 'hidden'],
-        });
-        sync();
-      });
     },
   };
 }
@@ -441,24 +455,37 @@ async function readBakery(page) {
   return { featured: await feed(featured), latest: await feed(latest) };
 }
 
-async function readReference(page) {
-  const response = await page.goto(`${origin}/reference`, { waitUntil: 'domcontentloaded', timeout });
-  if (!response?.ok()) throw new Error('Could not load Strudel reference.');
-  const entries = await page.locator('h2[id]').evaluateAll(headings => headings.map(heading => {
+// Playwright runs this function in the reference page, without module scope.
+function parseReference(headings) {
+  return headings.map(heading => {
     const clean = text => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' ').trim();
     const name = clean(heading.innerText);
-    const names = [name], parts = [name];
-    for (let node = heading.nextElementSibling; node && node.tagName !== 'H2'; node = node.nextElementSibling) {
-      const text = clean(node.innerText);
-      if (!text) continue;
-      if (text.startsWith('Synonyms:')) names.push(...text.slice(9).trim().split(/,\s*/));
-      if (node.querySelector('pre') && parts.at(-1) !== 'Examples') parts.push('Examples');
-      parts.push(text);
+    const names = [name], parts = [{ text: name }];
+    let number = 0;
+    function addPart(node) {
+      if (node.nodeName === 'PRE') {
+        const code = node.textContent.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ');
+        if (code.trim()) parts.push({ number: ++number, code });
+      } else if (node.querySelector?.('pre')) {
+        for (const child of node.childNodes) addPart(child);
+      } else {
+        const text = clean(node.innerText ?? node.textContent);
+        if (!text) return;
+        if (text.startsWith('Synonyms:')) {
+          names.push(...text.slice(9).trim().split(/,\s*/));
+          parts[0].text += '\n' + text;
+        } else if (node.nodeName === 'UL' && parts.at(-1).text === 'Arguments') {
+          parts.at(-1).text += '\n' + text;
+        } else {
+          parts.push({ text });
+        }
+      }
     }
-    return { names, text: parts.join('\n') };
-  }));
-  if (!entries.length) throw new Error('Empty Strudel reference.');
-  return entries;
+    for (let node = heading.nextElementSibling; node && node.tagName !== 'H2'; node = node.nextElementSibling) {
+      addPart(node);
+    }
+    return { names, parts };
+  });
 }
 
 function referenceLines(text, width) {
@@ -473,6 +500,50 @@ function referenceLines(text, width) {
     rows.push(line);
   }
   return rows;
+}
+
+// Code rows carry their logical position. A heading selects the whole example.
+function referenceRows(entry, width, exampleCode) {
+  const rows = [];
+  for (const part of entry.parts) {
+    if (rows.length) rows.push({ text: '' });
+    if (!part.number) {
+      for (const text of referenceLines(part.text, width)) rows.push({ text });
+      continue;
+    }
+    for (const text of referenceLines(`# Example ${part.number}`, width)) rows.push({ text, part });
+    // Match the editor's fixed-width wrapping, including empty lines.
+    for (const [row, line] of exampleCode(part).split('\n').entries()) {
+      for (let col = 0; col < Math.max(1, line.length); col += width) {
+        const text = line.slice(col, col + width).replace(/\t/g, ' ');
+        rows.push({ text, part, row, col });
+      }
+    }
+  }
+  return rows;
+}
+
+function referenceIndex(rows, anchor) {
+  if (anchor.row === undefined) return rows.findIndex(item => item.part === anchor.part);
+  return rows.findLastIndex(item =>
+    item.part === anchor.part && item.row === anchor.row && item.col <= anchor.col);
+}
+
+function matchReference(entries, query, complete) {
+  const search = query.toLowerCase();
+  if (complete) {
+    return entries.flatMap(entry => entry.names).filter(name => name.toLowerCase().startsWith(search))
+      .sort((a, b) => a.localeCompare(b)).map(name => ({ names: [name] }));
+  }
+  return entries.filter(entry => entry.names.some(name => name.toLowerCase().includes(search)));
+}
+
+async function readReference(page) {
+  const response = await page.goto(`${origin}/reference`, { waitUntil: 'domcontentloaded', timeout });
+  if (!response?.ok()) throw new Error('Could not load Strudel reference.');
+  const entries = await page.locator('h2[id]').evaluateAll(parseReference);
+  if (!entries.length) throw new Error('Empty Strudel reference.');
+  return entries;
 }
 
 async function readExamples(page) {
@@ -577,7 +648,7 @@ async function main() {
     return;
   }
 
-  let settings = await loadSettings();
+  const settings = await loadSettings();
   let output = args.output ?? process.env.STRUDEL_OUTPUT ?? settings.output;
   if (!output || output === 'pulse:' || (output !== 'default' && process.platform !== 'linux')) {
     console.error('Choose a Linux audio output from --list-outputs or use --output default.');
@@ -597,7 +668,7 @@ async function main() {
   try {
     live = await liveSettings(settings);
   } catch {
-    startupWarning = 'Prebake unavailable. Check the file in F10 Settings.';
+    startupWarning = 'Prebake unavailable. Check the file in F10 Setup.';
     live = await liveSettings({ ...settings, prebake: '' });
   }
   let browser = await launchBrowser(output);
@@ -620,9 +691,24 @@ async function main() {
       }
       screen?.render();
     }
-    let strudel = await connectStrudel(browser, live, {
-      onLog: appendLog, onAnalysis: updateAnalysis, analysisHz: settings.analysisHz,
-    });
+    let playing = false, quitting = false, evalError = '';
+    const callbacks = {
+      onLog: appendLog,
+      onAnalysis: updateAnalysis,
+      onError(source, message) {
+        if (source !== browser || quitting) return;
+        evalError = message;
+        screen?.render();
+      },
+      onPlaybackChange(source, started) {
+        if (!screen || source !== browser) return;
+        // A newer evaluation or restart may have overtaken the notification.
+        run(async () => {
+          if (source === browser && playing !== started) await refreshPlayback();
+        });
+      },
+    };
+    let strudel = await connectStrudel(browser, live, { ...callbacks, analysisHz: settings.analysisHz });
     let patternContext = await browser.newContext();
     screen = blessed.screen({
       smartCSR: true, dockBorders: true, ignoreDockContrast: true, title: 'Strudel',
@@ -649,18 +735,68 @@ async function main() {
     }
 
     const editorPane = createPane(` ${file} `, { top: 0 });
-    editor = new TerminalEditor(editorPane, {
-      text: initial,
-      settings,
-      onComplete: prefix => void openHelp(prefix),
-    });
+    const killBuffer = { text: '' };
+    const editorOptions = { settings, killBuffer, onComplete: prefix => void openHelp(prefix) };
+    editor = new TerminalEditor(editorPane, editorOptions, initial);
     let draft = { path: file, savedSource: editor.getText() };
 
     const controls = createPane(' Live controls ', { height: controlRows, keys: true, hidden: true });
     const analysis = createPane(' Analysis ', { hidden: true });
     const log = createPane(' Strudel log | PgUp/PgDn ', { height: settings.logRows + 2 });
 
-    function createPicker(toggleKey, cancel) {
+    const views = [];
+    const currentView = () => views.at(-1);
+    const controlView = { box: controls, pane: controls, keepVisible: true };
+
+    // Insertions need an editor. Playback and export can also use a selected
+    // example, even when another view (such as live controls) has focus.
+    function activeEditor() {
+      return views.findLast(view => view.editor)?.editor ?? editor;
+    }
+
+    function activeSource() {
+      for (let i = views.length - 1; i >= 0; i--) {
+        const source = views[i].getSource?.();
+        if (source !== undefined) return { source, subject: 'example' };
+      }
+      return { source: editor.getText(), subject: 'draft' };
+    }
+
+    function focusView() {
+      const view = currentView();
+      view?.box.setFront();
+      (view?.pane ?? editorPane).focus();
+    }
+
+    function enterView(view) {
+      views.push(view);
+      view.box.show();
+      focusView();
+    }
+
+    function disposeView(view) {
+      if (!view.keepVisible) view.box.hide();
+      view.dispose?.();
+      view.menu = undefined;
+    }
+
+    function leaveView(view) {
+      // Stopping playback can remove live controls from below another view.
+      const index = views.indexOf(view);
+      if (index < 0) return;
+      views.splice(index, 1);
+      disposeView(view);
+      if (index === views.length) focusView();
+      screen.render();
+    }
+
+    function returnToDraft() {
+      while (views.length) disposeView(views.pop());
+      focusView();
+      screen.render();
+    }
+
+    function createPicker(cancel) {
       const box = blessed.box({
         parent: screen, top: 0, left: 0, right: 0, bottom: footerRows,
         border: 'line', hidden: true,
@@ -673,12 +809,13 @@ async function main() {
         style: { selected: { inverse: true } },
       });
       const picker = {
-        box, list,
+        box, list, filter,
+        get pane() { return picker.active?.pane ?? list; },
+        get editor() { return picker.active?.editor; },
         open(state, label) {
-          picker.menu = { previousFocus: screen.focused, ...state };
+          picker.menu = state;
           if (label) box.setLabel(label);
-          box.show();
-          list.focus();
+          enterView(picker);
           return picker.menu;
         },
         show(prompt, rows, index = 0) {
@@ -687,28 +824,32 @@ async function main() {
           list.select(index);
           screen.render();
         },
-        close(pane = picker.menu.previousFocus) {
-          picker.menu = undefined;
-          box.hide();
-          (pane.hidden ? editorPane : pane).focus();
-          screen.render();
+        close() {
+          leaveView(picker);
         },
       };
-      const dismiss = cancel ?? (() => picker.close());
-      list.on('cancel', dismiss);
-      if (toggleKey) list.key(toggleKey, dismiss);
+      list.on('cancel', () => {
+        if (picker.menu.busy) return;
+        if (cancel) cancel();
+        else picker.close();
+      });
       return picker;
     }
 
-    const prefs = createPicker('f10', closeSettings);
+    const prefs = createPicker();
     const outputs = createPicker();
-    const help = createPicker('f1');
-    const sounds = createPicker('f2');
-    const patterns = createPicker('f7', cancelPatternPicker);
+    const sounds = createPicker();
+    const patterns = createPicker(cancelPatternPicker);
+    const exit = createPicker();
+    function exitPrompt() {
+      const draftWarning = exit.menu.dirty ? 'Unsaved draft. ' : '';
+      return draftWarning + (playing ? 'Quitting will stop playback.' : 'Quit Strudel?');
+    }
     const exportBox = blessed.box({
       parent: screen, top: 0, left: 0, right: 0, bottom: footerRows,
       label: ' Export to WAV ', border: 'line', hidden: true, wrap: false, keys: true,
     });
+    const exportView = { box: exportBox, pane: exportBox };
     const status = blessed.box({ parent: screen, bottom: 1, height: 1 });
     const footer = blessed.box({
       parent: screen, bottom: 0, height: 1, style: { inverse: true },
@@ -724,10 +865,9 @@ async function main() {
     }
 
     let visibleLogRows = 0;
-    let playing = false;
     let values = [], selected = 0, controlCursorX = 0;
-    let lastStatus = startupWarning ?? 'Editing draft.', evalError = '';
-    let reference, referenceRequest, exportMenu;
+    let lastStatus = `${startupWarning ?? 'Editing draft.'} F12 or Ctrl-Q to quit.`;
+    let reference, referenceRequest;
     const fieldLabels = ['File', 'Start cycle', 'End cycle', 'Sample rate', 'Maximum polyphony', 'Multi Channel Orbits'];
 
     screen.on('prerender', () => {
@@ -748,8 +888,9 @@ async function main() {
       } else {
         analysis.hide();
       }
-      controls.bottom = analysis.bottom + analysisRows;
-      editorPane.bottom = controls.bottom + liveRows;
+      const paneBottom = analysis.bottom + analysisRows;
+      editorPane.bottom = paneBottom + liveRows;
+      controls.bottom = currentView() === controlView && views.length > 1 ? footerRows : paneBottom;
 
       if (visibleLogRows) {
         log.show();
@@ -764,6 +905,7 @@ async function main() {
       }
 
       editor.paint();
+      for (const view of views) view.paint?.();
 
       if (!controls.hidden) {
         const width = Math.max(1, controls.width - controls.iwidth);
@@ -771,6 +913,7 @@ async function main() {
         controlCursorX = strip.cursorX;
         if (controls.getContent() !== strip.text) controls.setContent(strip.text);
       }
+      const exportMenu = exportView.menu;
       if (exportMenu) {
         const { fields, index, cursor } = exportMenu;
         exportBox.setText(fields.map((value, i) => {
@@ -781,51 +924,56 @@ async function main() {
           return label + value.slice(left);
         }).join('\n'));
       }
-      status.setText(exportMenu?.message || evalError || lastStatus);
-      status.style.fg = !exportMenu && evalError ? 'red' : 'white';
+      const exporting = currentView() === exportView;
+      const error = evalError && playing ? `Still playing | ${evalError}` : evalError;
+      status.setText((exporting && exportMenu.message) || error || lastStatus);
+      status.style.fg = !exporting && evalError ? 'red' : 'white';
       footer.setContent(shortcuts());
     });
 
     function shortcuts() {
-      if (outputs.menu) return ' ↑/↓ select | Enter choose | Esc back to Settings';
-      if (prefs.menu) return prefs.list.selected === 0
-        ? ' Space devices | ←/→ change | ↑/↓ field | Enter save | Esc cancel'
-        : ' ↑/↓ field | ←/→ or Space change | Type value | Enter save | Esc cancel';
-      if (sounds.menu) {
-        const preview = sounds.menu.view === 'sounds' ? ' | Space preview' : '';
-        return ` Tab view | Type to filter | ↑/↓${preview} | Enter insert | F6 stop | Esc`;
+      const view = currentView();
+      const f5 = playing ? 'F5 Reload' : 'F5 Play';
+      if (view === exit) return exit.menu.busy
+        ? ' Saving draft…'
+        : ' ↑/↓ Select | Enter Confirm | F6 Stop | Esc Cancel';
+      if (view === controlView) return ` ↑/↓ Select | ←/→ Adjust | ${f5} | F6 Stop | Esc Back`;
+      if (view === outputs) return ' ↑/↓ Select | Enter Choose | Esc Back to Settings';
+      if (view === prefs) return prefs.list.selected === 0
+        ? ' Space Devices | ←/→ Change | ↑/↓ Field | Enter Save | Esc Cancel'
+        : ' ↑/↓ Field | ←/→ or Space Change | Type value | Enter Save | Esc Cancel';
+      if (view === sounds) {
+        const preview = sounds.menu.view === 'sounds' ? ' | Space Preview' : '';
+        return ` Tab View | Type to filter | ↑/↓${preview} | Enter Insert | F6 Stop | Esc`;
       }
-      if (patterns.menu) {
+      if (view === patterns) {
         const { busy, replacement, feed } = patterns.menu;
-        if (busy) return ' F6 stop';
-        if (replacement) return ' ↑/↓ select | Enter confirm | F6 stop | Esc';
-        const paging = patternFeeds[feed] === 'Local' ? '' : ' | PgUp/PgDn page';
-        return ` Tab feed | Type to filter | ↑/↓${paging} | Enter open | F6 stop | Esc`;
+        if (busy) return ' F6 Stop';
+        if (replacement) return ' ↑/↓ Select | Enter Confirm | F6 Stop | Esc';
+        const paging = patternFeeds[feed] === 'Local' ? '' : ' | PgUp/PgDn Page';
+        return ` Tab Feed | Type to filter | ↑/↓${paging} | Enter Open | F6 Stop | Esc`;
       }
-      if (help.menu?.prefix) return ' Type to filter | ↑/↓ select | Enter complete | Esc cancel';
-      if (help.menu) return help.menu.entry
-        ? ' ↑/↓ line | PgUp/PgDn page | Tab index | F6 stop | Esc close'
-        : ' Type to filter | ↑/↓ select | Enter read | F6 stop | Esc close';
-      if (exportMenu?.saving) return ' Saving WAV | F6 stop playback';
-      if (exportMenu) return exportMenu.busy
-        ? ' Esc cancel | F6 stop playback'
-        : ' Tab or ↑/↓ field | Type to replace | Space toggle | Enter export | Esc cancel';
+      if (view?.shortcuts) return view.shortcuts(f5);
+      if (view === exportView && view.menu.saving) return ' Saving WAV | F6 Stop playback';
+      if (view === exportView) return view.menu.busy
+        ? ' Esc Cancel | F6 Stop playback'
+        : ' Tab or ↑/↓ Field | Type to replace | Space Toggle | Enter Export | Esc Cancel';
       if (settings.zen) return '';
-      const hint = screen.focused === editorPane && (editor.markHint() || editor.matchingHint());
-      const target = screen.focused === controls ? 'editor' : 'controls';
-      return hint || shortcutLine(screen.width, controls.hidden ? null : target);
+      return editor.hint() || shortcutLine(screen.width, !controls.hidden, f5);
     }
 
     screen.on('render', () => {
       let target = screen.focused;
+      const view = currentView();
+      if (view?.editor) return view.editor.placeCursor();
       if (target === editorPane) return editor.placeCursor();
 
       let x = 0, y = 0;
       if (target === controls && !controls.hidden) {
         x = controlCursorX;
-      } else if (target === exportBox && exportMenu) {
-        x = exportMenu.x;
-        y = exportMenu.index;
+      } else if (target === exportBox && exportView.menu) {
+        x = exportView.menu.x;
+        y = exportView.menu.index;
       } else if (target?.type === 'list') {
         const empty = (target === sounds.list && !sounds.menu?.matches?.length)
           || (target === patterns.list && !patterns.menu?.replacement && !patterns.menu?.matches?.length);
@@ -846,24 +994,22 @@ async function main() {
       screen.render();
     }
 
-    function onEvalError(message) {
-      evalError = message;
-      screen.render();
+    async function refreshPlayback(index) {
+      applyPlayback(await strudel.playback(), index);
     }
-    await strudel.watchError(onEvalError);
 
-    async function refreshControls(index = selected) {
+    function applyPlayback(state, index = selected) {
+      if (state.playing !== playing) lastStatus = state.playing ? 'Playing.' : 'Stopped.';
+      playing = state.playing;
+      if (exit.menu && !exit.menu.busy) exit.filter.setText(exitPrompt());
+      values = state.values;
       if (!playing) analysisLines = [];
-      values = playing ? await strudel.values() : [];
       if (values.length) {
         selected = clamp(index, 0, values.length - 1);
         controls.show();
       } else {
         selected = 0;
-        if (screen.focused === controls) {
-          editorPane.focus();
-          lastStatus = 'Editing draft.';
-        }
+        leaveView(controlView);
         controls.hide();
       }
       screen.render();
@@ -871,11 +1017,12 @@ async function main() {
 
     // Serialize browser actions. Callers capture the draft before queueing.
     let pending = Promise.resolve();
-    let quitting = false;
     function run(action) {
       if (quitting) return;
-      pending = pending.then(action).catch(err => report(String(err.message ?? err).split('\n')[0]));
+      pending = pending.then(action).catch(err => report(errorLine(err)));
     }
+
+    await refreshPlayback();
 
     async function saveDraft(target, source) {
       if (target.newFile) {
@@ -892,23 +1039,19 @@ async function main() {
     async function restartRepl(device, config, persist) {
       const next = await launchBrowser(device);
       try {
-        const repl = await connectStrudel(next, config, {
-          onLog: appendLog, onAnalysis: updateAnalysis, analysisHz: persist.analysisHz,
-        });
+        const repl = await connectStrudel(next, config, { ...callbacks, analysisHz: persist.analysisHz });
         const context = await next.newContext();
-        await repl.watchError(message => {
-          if (browser === next) onEvalError(message);
-        });
+        const state = await repl.playback();
         await saveSettings(persist);
         const previous = browser;
         browser = next;
         strudel = repl;
         patternContext = context;
+        for (const view of views) view.onRestart?.();
         output = device;
         live = config;
         evalError = '';
-        playing = false;
-        await refreshControls();
+        applyPlayback(state);
         await previous.close();
       } catch (err) {
         if (browser !== next) await next.close();
@@ -933,10 +1076,6 @@ async function main() {
       prefs.open({ values: { ...settings }, device: output }, ' Settings ');
       prefs.list.select(0);
       showSettings();
-    }
-
-    function closeSettings() {
-      if (!prefs.menu.busy) prefs.close();
     }
 
     prefs.list.key(['tab', 'S-tab'], (_, key) => {
@@ -1004,15 +1143,14 @@ async function main() {
             await saveSettings(candidate);
             if (candidate.analysisHz !== settings.analysisHz) await strudel.setAnalysisRate(candidate.analysisHz);
           }
-          settings = candidate;
-          editor.setOptions(candidate);
-          menu.busy = false;
-          closeSettings();
+          // All open editors share the same validated settings.
+          Object.assign(settings, candidate);
+          prefs.close();
           report(restart ? 'Settings saved. F5 to resume playback.' : 'Settings saved.');
         } catch (err) {
           menu.busy = false;
           menu.editing = undefined;
-          showSettings(`Cannot save. ${err.message.split('\n')[0]}`);
+          showSettings(`Cannot save. ${errorLine(err)}`);
         }
       });
     });
@@ -1050,27 +1188,24 @@ async function main() {
     function openExport() {
       const { dir, name } = parse(draft.path);
       const path = join(dir, name + '.wav');
-      exportMenu = {
-        previousFocus: screen.focused, fields: [path, '0', '1', '48000', '1024', 'On'],
-        index: 0, cursor: path.length, replace: true, message: 'Export current draft. End cycle is exclusive.',
+      const { source, subject } = activeSource();
+      exportView.menu = {
+        source, fields: [path, '0', '1', '48000', '1024', 'On'],
+        index: 0, cursor: path.length, replace: true, message: `Export current ${subject}. End cycle is exclusive.`,
       };
-      exportBox.show();
-      exportBox.focus();
+      enterView(exportView);
       screen.render();
     }
 
     function closeExport(message) {
-      const { previousFocus } = exportMenu;
-      exportMenu = undefined;
-      exportBox.hide();
-      (previousFocus.hidden ? editorPane : previousFocus).focus();
+      leaveView(exportView);
       report(message);
     }
 
     async function submitExport(menu) {
-      const source = editor.getText();
+      const source = menu.source;
       const fields = [...menu.fields];
-      if (!source.trim()) return 'The draft is empty.';
+      if (!source.trim()) return 'Nothing to export.';
       if (!fields[0].trim() || fields[0].endsWith('/')) return 'Enter a WAV file name.';
       if (!/\.wav$/i.test(fields[0])) fields[0] += '.wav';
       for (let i = 1; i <= 4; i++) {
@@ -1088,16 +1223,16 @@ async function main() {
       screen.render();
       try {
         menu.page = await browser.newPage();
-        if (exportMenu !== menu) return;
+        if (exportView.menu !== menu) return;
         const wav = await renderWav(menu.page, source, fields, live.prebakeScript);
-        if (exportMenu !== menu || quitting) return;
+        if (exportView.menu !== menu || quitting) return;
         menu.message = 'Saving WAV…';
         menu.saving = saveNewFile(fields[0], dest => copyFile(wav, dest, constants.COPYFILE_EXCL));
         screen.render();
         const path = await menu.saving;
         if (!quitting) closeExport(`Exported ${path}`);
       } catch (err) {
-        return `Export failed. ${stripVTControlCharacters(err.message).split('\n')[0]}`;
+        return `Export failed. ${errorLine(err)}`;
       } finally {
         await menu.page?.close().catch(() => {});
         menu.saving = undefined;
@@ -1106,9 +1241,9 @@ async function main() {
     }
 
     exportBox.on('keypress', async (ch, key) => {
-      const menu = exportMenu;
+      const menu = exportView.menu;
       if (!menu || menu.saving) return;
-      if (key.name === 'escape' || key.name === 'f8') {
+      if (key.name === 'escape') {
         closeExport('Export cancelled.');
         await menu.page?.close().catch(() => {});
         return;
@@ -1147,45 +1282,6 @@ async function main() {
       if (!quitting) screen.render();
     });
 
-    function showHelp(index = 0) {
-      const { menu } = help;
-      if (menu.entry) {
-        const rows = referenceLines(menu.entry.text, Math.max(1, help.list.width - 1));
-        return help.show('Function details', rows, index);
-      }
-      const query = menu.query.toLowerCase();
-      const entries = reference ?? [];
-      menu.matches = menu.prefix
-        ? entries.flatMap(entry => entry.names).filter(name => name.toLowerCase().startsWith(query))
-          .sort((a, b) => a.localeCompare(b)).map(name => ({ names: [name] }))
-        : entries.filter(entry => entry.names.some(name => name.toLowerCase().includes(query)));
-      const rows = menu.matches.map(entry => entry.names.join(', '));
-      if (!rows.length) rows.push(menu.message || 'No matching functions.');
-      help.show(`Filter: ${menu.query}`, rows, index);
-    }
-
-    async function openHelp(prefix = '') {
-      const menu = help.open({ prefix, query: prefix }, prefix ? ' Complete function ' : ' Function reference ');
-      const word = editor.wordAtCursor();
-      if (!reference) {
-        menu.message = 'Loading reference from strudel.cc…';
-        showHelp();
-        try {
-          referenceRequest ??= withPage(patternContext, readReference);
-          reference = await referenceRequest;
-          menu.message = '';
-        } catch {
-          referenceRequest = undefined;
-          menu.message = 'Could not load reference. Reopen to retry.';
-        }
-        if (help.menu !== menu) return;
-      }
-      if (!menu.prefix && !menu.query && menu.previousFocus === editorPane) {
-        menu.entry = reference?.find(entry => entry.names.includes(word));
-      }
-      showHelp();
-    }
-
     function onFilter(picker, accepts, refresh) {
       picker.list.on('keypress', (ch, key) => {
         const { menu } = picker;
@@ -1196,40 +1292,171 @@ async function main() {
         refresh();
       });
     }
-    onFilter(help, (menu, ch, key) => !menu.entry && (key.name === 'backspace' || /^[\w$]$/.test(ch)), showHelp);
     onFilter(patterns, menu => !menu.busy && !menu.replacement, showPatterns);
     onFilter(sounds, (_, ch, key) => key.name !== 'space', () => {
       sounds.menu.tabAnchor = undefined;
       filterSounds();
     });
 
-    help.list.on('select', (_, index) => {
-      const { menu } = help;
-      const entry = menu.matches?.[index];
-      if (menu.entry || !entry) return;
-      if (!menu.prefix) {
-        menu.entry = entry;
-        return showHelp();
-      }
-      editor.completeWord(entry.names[0]);
-      help.close();
-    });
-    help.list.key('tab', () => {
-      const { menu } = help;
-      if (!menu.entry) return;
-      const index = (menu.matches ?? reference).indexOf(menu.entry);
-      menu.entry = undefined;
-      showHelp(index);
-    });
-    for (const list of [help.list, sounds.list]) {
+    function bindPaging(list) {
       list.key(['pageup', 'pagedown'], (_, key) => {
         list.move(Math.max(1, list.height) * (key.name === 'pageup' ? -1 : 1));
         screen.render();
       });
     }
+    bindPaging(sounds.list);
     screen.on('resize', () => {
-      if (help.menu?.entry) showHelp(help.list.selected);
+      for (const view of views) view.resize?.();
     });
+
+    function createReferencePicker(source) {
+      const help = createPicker();
+      help.isReference = true;
+      bindPaging(help.list);
+
+      // Each lookup owns its editors. Only the original parts are shared.
+      const editors = new Map();
+      const exampleCode = part => editors.get(part)?.editor.getText() ?? part?.code;
+      let rows = [];
+      const selectedRow = () => rows[help.list.selected];
+      const getSource = () => exampleCode(help.active?.part ?? selectedRow()?.part);
+
+      function copyExample() {
+        const code = getSource();
+        if (code === undefined) return;
+        killBuffer.text = code;
+        report('Example copied. Ctrl-Y to yank.');
+      }
+
+      function createExample({ part, row, col }) {
+        const pane = blessed.box({
+          parent: help.box, top: 1, left: 0, right: 0, bottom: 0, hidden: true, wrap: false,
+        });
+        const editor = new TerminalEditor(pane, editorOptions, part.code, { row, col, top: help.list.childBase });
+        pane.key('M-w', copyExample);
+        pane.key('escape', stopEditing);
+        return { part, pane, editor };
+      }
+
+      function startEditing(location) {
+        const { part } = location;
+        if (!editors.has(part)) editors.set(part, createExample(location));
+        help.active = editors.get(part);
+        help.filter.setText(`${help.menu.entry.names[0]} | Editing example ${part.number}`);
+        help.list.hide();
+        help.pane.show();
+        help.pane.focus();
+        refresh();
+      }
+
+      function stopEditing() {
+        const { pane, part, editor } = help.active;
+        help.active = undefined;
+        pane.hide();
+        help.list.show();
+        help.list.focus();
+        refresh(0, { part, ...editor.cursor() });
+      }
+
+      function refresh(index = 0, anchor) {
+        const { menu, active } = help;
+        if (!menu.entry) {
+          rows = [];
+          menu.matches = matchReference(reference ?? [], menu.query, Boolean(menu.prefix));
+          const names = menu.matches.map(entry => entry.names.join(', '));
+          if (!names.length) names.push(menu.message || 'No matching functions.');
+          return help.show(`Filter: ${menu.query}`, names, index);
+        }
+
+        const width = Math.max(1, help.list.width - 1);
+        rows = referenceRows(menu.entry, width, exampleCode);
+        const lines = rows.map(item => item.text);
+        if (active) {
+          // The editor draws its own code between the read-only rows.
+          const start = rows.findIndex(item => item.part === active.part && item.row === 0);
+          const end = rows.findLastIndex(item => item.part === active.part);
+          active.context = { width, before: lines.slice(0, start), after: lines.slice(end + 1) };
+          return screen.render();
+        }
+        if (anchor?.part) index = referenceIndex(rows, anchor);
+        help.show('Function details', lines, index);
+      }
+
+      help.getSource = getSource;
+      help.refresh = refresh;
+      help.paint = () => help.active?.editor.paint(help.active.context);
+      help.resize = () => {
+        if (help.menu.entry) refresh(help.list.selected, selectedRow());
+      };
+      help.dispose = () => {
+        for (const { editor } of editors.values()) editor.destroy();
+        help.box.destroy();
+      };
+      help.shortcuts = f5 => {
+        if (help.editor) {
+          return help.editor.hint() || (screen.width < 78
+            ? ` Alt-W Copy  ${f5}  F6 Stop  Esc Back`
+            : ` F1 Help | F2 Sounds | F4 Sliders | ${f5} | F6 Stop | Alt-W Copy | Esc Back`);
+        }
+        if (selectedRow()?.part) return screen.width < 75
+          ? ` Enter Edit  Alt-W Copy  ${f5}  F6 Stop`
+          : ` ↑/↓ | Enter Edit | Alt-W Copy | ${f5} | F6 Stop | Tab Index | Esc`;
+        if (help.menu.prefix) return ' Type to filter | ↑/↓ Select | Enter Complete | Esc Cancel';
+        return help.menu.entry
+          ? ' ↑/↓ Line | PgUp/PgDn Page | Tab Index | F6 Stop | Esc Close'
+          : ' Type to filter | ↑/↓ Select | Enter Read | F6 Stop | Esc Close';
+      };
+
+      help.list.key('M-w', copyExample);
+      onFilter(help, (menu, ch, key) => !menu.entry && (key.name === 'backspace' || /^[\w$]$/.test(ch)), refresh);
+      help.list.on('select', (_, index) => {
+        const { menu } = help;
+        if (menu.entry) {
+          if (rows[index]?.part) startEditing(rows[index]);
+          return;
+        }
+        const entry = menu.matches?.[index];
+        if (!entry) return;
+        if (!menu.prefix) {
+          menu.entry = entry;
+          return refresh();
+        }
+        source.completeWord(entry.names[0]);
+        help.close();
+      });
+      help.list.key('tab', () => {
+        const { menu } = help;
+        if (!menu.entry) return;
+        const index = (menu.matches ?? reference).indexOf(menu.entry);
+        menu.entry = undefined;
+        refresh(index);
+      });
+      return help;
+    }
+
+    async function openHelp(prefix = '') {
+      const source = activeEditor();
+      const word = source.wordAtCursor();
+      const help = createReferencePicker(source);
+      const menu = help.open({ prefix, query: prefix }, prefix ? ' Complete function ' : ' Function reference ');
+      if (!reference) {
+        menu.message = 'Loading reference from strudel.cc…';
+        help.refresh();
+        try {
+          referenceRequest ??= withPage(patternContext, readReference);
+          reference = await referenceRequest;
+          menu.message = '';
+        } catch {
+          referenceRequest = undefined;
+          menu.message = 'Could not load reference. Reopen to retry.';
+        }
+        if (help.menu !== menu) return;
+      }
+      if (!menu.prefix && !menu.query) {
+        menu.entry = reference?.find(entry => entry.names.includes(word));
+      }
+      help.refresh();
+    }
 
     function filterSounds(anchor) {
       const { menu } = sounds;
@@ -1240,14 +1467,26 @@ async function main() {
       menu.matches = names.filter(name => name.toLowerCase().includes(query));
       const emptyMessage = menu.loadMessage || (names.length
         ? `No matching ${kind}.` : `No ${kind} are available.`);
-      sounds.box.setLabel(banks ? ' Sounds | [Drum banks] ' : ' [Sounds] | Drum banks ');
+      const tabs = banks ? 'Sounds | [Drum banks]' : '[Sounds] | Drum banks';
+      const destination = menu.target === editor ? 'draft' : 'example';
+      sounds.box.setLabel(` Insert into ${destination} | ${tabs} `);
       const index = anchor ? menu.matches.findIndex(name => name.localeCompare(anchor) >= 0) : 0;
       const rows = menu.matches.length ? menu.matches : [emptyMessage];
       sounds.show(`Filter: ${menu.query}`, rows, index < 0 ? rows.length - 1 : index);
     }
 
     function openSounds() {
-      const menu = sounds.open({ view: 'sounds', query: '', loadMessage: 'Loading sounds from strudel.cc…' });
+      sounds.open({ view: 'sounds', query: '', target: activeEditor() });
+      loadSounds();
+    }
+
+    sounds.onRestart = loadSounds;
+    function loadSounds() {
+      const { menu } = sounds;
+      const anchor = menu.matches?.[sounds.list.selected];
+      menu.catalog = undefined;
+      menu.tabAnchor = undefined;
+      menu.loadMessage = 'Loading sounds from strudel.cc…';
       filterSounds();
       run(async () => {
         if (sounds.menu !== menu) return;
@@ -1257,7 +1496,7 @@ async function main() {
         } catch {
           menu.loadMessage = 'Could not load sounds from strudel.cc. Reopen to retry.';
         }
-        if (sounds.menu === menu) filterSounds();
+        if (sounds.menu === menu) filterSounds(anchor);
       });
     }
 
@@ -1296,8 +1535,8 @@ async function main() {
     sounds.list.on('select', (_, index) => {
       const name = sounds.menu.matches[index];
       if (!name) return;
-      editor.insertText(name);
-      sounds.close(editorPane);
+      sounds.menu.target.insertText(name);
+      sounds.close();
     });
 
     function showPatterns() {
@@ -1336,6 +1575,7 @@ async function main() {
       menu.request = request;
       const result = await request.catch(() => null);
       if (patterns.menu !== menu || menu.request !== request) return;
+      menu.request = undefined;
       if (result) {
         menu.entries = result.entries;
         menu.hasNext = result.hasNext;
@@ -1346,17 +1586,21 @@ async function main() {
       showPatterns();
     }
 
+    patterns.onRestart = () => {
+      const { menu } = patterns;
+      menu.readPage = webPatterns(patternContext);
+      if (menu.request && patternFeeds[menu.feed] !== 'Local') void loadPatternPage(menu.page);
+    };
+
     function openPatterns() {
       patterns.open({ feed: 0, query: '', readPage: webPatterns(patternContext) });
       void loadPatternPage(0);
     }
 
-    function playDraft() {
-      const source = editor.getText();
+    function playSource(source) {
       run(async () => {
         await strudel.play(source);
-        playing = true;
-        await refreshControls();
+        await refreshPlayback();
         report('Evaluation sent.');
       });
     }
@@ -1369,13 +1613,13 @@ async function main() {
       draft = { path, savedSource: editor.getText(), newFile: !entry.path };
       editorPane.setLabel(` ${path} `);
       lastStatus = `Opened ${entry.title}`;
-      patterns.close(editorPane);
-      if (settings.patternAutoStart) playDraft();
+      // Opening a new draft ends the navigation history of the old draft.
+      returnToDraft();
+      if (settings.patternAutoStart) playSource(editor.getText());
     }
 
     function cancelPatternPicker() {
       const { menu } = patterns;
-      if (menu.busy) return;
       if (!menu.replacement) return patterns.close();
       menu.replacement = undefined;
       showPatterns();
@@ -1423,61 +1667,118 @@ async function main() {
       });
     });
 
-    editorPane.key('f4', () => run(async () => {
-      await refreshControls();
-      if (controls.hidden || screen.focused !== editorPane) return;
-      controls.focus();
-      report('Controls: ↑/↓ select, ←/→ adjust. F4 returns to the draft.');
-    }));
+    function openControls() {
+      const previous = currentView();
+      const pane = screen.focused;
+      run(async () => {
+        await refreshPlayback();
+        if (controls.hidden || currentView() !== previous || screen.focused !== pane || views.includes(controlView)) return;
+        enterView(controlView);
+        report('Adjusting live controls.');
+      });
+    }
 
-    controls.key('f4', () => {
-      editorPane.focus();
-      report('Editing draft.');
+    controls.key('escape', () => {
+      leaveView(controlView);
+      report(activeEditor() === editor ? 'Editing draft.' : 'Editing example.');
     });
     controls.key(['up', 'down'], (_, key) => run(() =>
-      refreshControls(selected + (key.name === 'up' ? -1 : 1))
+      refreshPlayback(selected + (key.name === 'up' ? -1 : 1))
     ));
     controls.key(['left', 'right'], (_, key) => run(async () => {
       if (!playing) return;
       await strudel.nudge(selected, key.name === 'left' ? 'ArrowLeft' : 'ArrowRight');
-      await refreshControls();
+      await refreshPlayback();
+    }));
+
+    for (const pane of [editorPane, controls]) {
+      pane.key(['pageup', 'pagedown'], (_, key) => {
+        if (!visibleLogRows) return;
+        const latest = Math.max(0, logLines.length - visibleLogRows);
+        const step = key.name === 'pageup' ? -visibleLogRows : visibleLogRows;
+        const start = clamp((logTop ?? latest) + step, 0, latest);
+        logTop = start === latest ? null : start;
+        screen.render();
+      });
+      pane.key('C-s', () => {
+        if (activeEditor() !== editor) return;
+        const target = draft;
+        const source = editor.getText();
+        run(() => saveDraft(target, source));
+      });
+    }
+    screen.key(['f1', 'f2', 'f4', 'f7', 'f8', 'f10'], (_, key) => {
+      const view = currentView();
+      if (exit.menu || view?.menu?.busy) return;
+      switch (key.name) {
+        case 'f1':
+          if (!view?.isReference || view.editor) void openHelp();
+          break;
+        case 'f2': if (!sounds.menu) openSounds(); break;
+        case 'f4': if (!views.includes(controlView)) openControls(); break;
+        case 'f7': if (!patterns.menu) openPatterns(); break;
+        case 'f8': if (!exportView.menu) openExport(); break;
+        case 'f10': if (!prefs.menu) openSettings(); break;
+      }
+    });
+    screen.key('f5', () => {
+      const view = currentView();
+      const source = !view || view === controlView ? activeSource().source : view.getSource?.();
+      if (source !== undefined) playSource(source);
+    });
+    screen.key('f6', () => run(async () => {
+      const stopped = await strudel.stop();
+      await refreshPlayback();
+      report(stopped ? 'Stopped.' : 'Already stopped.');
     }));
 
     await new Promise(quit => {
-      for (const pane of [editorPane, controls]) {
-        pane.key(['pageup', 'pagedown'], (_, key) => {
-          if (!visibleLogRows) return;
-          const latest = Math.max(0, logLines.length - visibleLogRows);
-          const step = key.name === 'pageup' ? -visibleLogRows : visibleLogRows;
-          const start = clamp((logTop ?? latest) + step, 0, latest);
-          logTop = start === latest ? null : start;
-          screen.render();
-        });
-        pane.key('f1', () => openHelp());
-        pane.key('f8', openExport);
-        pane.key('f2', openSounds);
-        pane.key('f7', openPatterns);
-        pane.key('f5', playDraft);
-        pane.key('f10', openSettings);
-        pane.key('C-s', () => {
-          const target = draft;
-          const source = editor.getText();
-          run(() => saveDraft(target, source));
-        });
+      function finish() {
+        quitting = true;
+        quit();
       }
-      screen.key('f6', () => run(async () => {
-        const stopped = await strudel.stop();
-        playing = false;
-        await refreshControls();
-        report(stopped ? 'Stopped.' : 'Already stopped.');
+
+      screen.key(['f12', 'C-q'], () => run(async () => {
+        if (exit.menu || quitting) return;
+        // Check after any queued evaluation or save. If the REPL is
+        // unreachable, still let the user confirm and quit.
+        let unavailable = false;
+        try {
+          await refreshPlayback();
+        } catch {
+          unavailable = true;
+        }
+        const dirty = editor.getText() !== draft.savedSource;
+        if (!dirty && !playing && !unavailable) return finish();
+        const choices = dirty ? ['Save and quit', 'Discard and quit', 'Cancel'] : ['Quit', 'Cancel'];
+        exit.open({ dirty, choices }, ' Quit Strudel? ');
+        exit.show(unavailable ? 'Playback state unavailable.' : exitPrompt(), choices);
       }));
-      screen.key('C-c', () => { quitting = true; quit(); });
+
+      exit.list.on('select', (_, index) => {
+        const menu = exit.menu;
+        if (menu.busy) return;
+        if (index === menu.choices.length - 1) return exit.close();
+        if (!menu.dirty || index === 1) return finish();
+        menu.busy = true;
+        exit.show('Saving draft…', []);
+        run(async () => {
+          try {
+            await saveDraft(draft, editor.getText());
+            finish();
+          } catch (err) {
+            menu.busy = false;
+            exit.show(`Save failed. ${errorLine(err)}`, menu.choices);
+          }
+        });
+      });
+
       editorPane.focus();
       screen.render();
     });
 
     await pending;
-    await exportMenu?.saving;
+    await exportView.menu?.saving;
   } finally {
     editor?.destroy();
     screen?.destroy();
@@ -1485,8 +1786,4 @@ async function main() {
   }
 }
 
-// Node 20 lacks import.meta.main. Resolve the symlink used by npm and npx.
-const entry = process.argv[1];
-if (import.meta.main ?? (entry && existsSync(entry) && realpathSync(entry) === fileURLToPath(import.meta.url))) {
-  await main();
-}
+await main();
