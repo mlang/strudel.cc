@@ -7,7 +7,8 @@ import { dirname, join, parse, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual, parseArgs, stripVTControlCharacters } from 'node:util';
-import { TerminalEditor } from './editor.mjs';
+import { EditorPane, TerminalEditor } from './editor.mjs';
+import { cells, displayText, nextOffset, offsetAt, previousOffset, snapOffset, wrapLine } from './text.mjs';
 
 const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'strudel.cc');
 const settingsPath = join(configDir, 'settings.json');
@@ -174,10 +175,10 @@ function controlStrip(values, selected, width) {
 function formatAnalysis(readings) {
   // Reserve space for -100.0 as well as silence and positive readings.
   const db = value => (value ? (20 * Math.log10(value)).toFixed(1) : '-inf').padStart(6);
-  let idWidth = 8;
-  for (const { id } of readings) idWidth = Math.max(idWidth, id.length);
-  return readings.map(({ id, peak, rms, max }) => {
-    const label = id.replace(/[\x00-\x1f\x7f-\x9f]/g, '').padEnd(idWidth);
+  const labels = readings.map(({ id }) => displayText(id.replace(/[\x00-\x1f\x7f-\x9f]/g, '')));
+  const idWidth = labels.reduce((width, label) => Math.max(width, cells(label)), 8);
+  return readings.map(({ peak, rms, max }, i) => {
+    const label = labels[i] + ' '.repeat(idWidth - cells(labels[i]));
     return `${label}  Peak ${db(peak)}  RMS ${db(rms)}  Max ${db(max)} dBFS${max >= 1 ? ' OVER' : ''}`;
   });
 }
@@ -491,11 +492,13 @@ function parseReference(headings) {
 function referenceLines(text, width) {
   const rows = [];
   for (let line of text.split('\n')) {
-    while (line.length > width) {
-      const space = line.lastIndexOf(' ', width);
-      const end = space > 0 ? space : width;
-      rows.push(line.slice(0, end));
-      line = line.slice(end).trimStart();
+    line = displayText(line);
+    while (cells(line) > width) {
+      const limit = offsetAt(line, width);
+      const space = line.lastIndexOf(' ', limit);
+      const end = space > 0 ? space : limit;
+      rows.push(end ? line.slice(0, end) : '?');
+      line = line.slice(end || nextOffset(line, 0)).trimStart();
     }
     rows.push(line);
   }
@@ -514,9 +517,8 @@ function referenceRows(entry, width, exampleCode) {
     for (const text of referenceLines(`# Example ${part.number}`, width)) rows.push({ text, part });
     // Match the editor's fixed-width wrapping, including empty lines.
     for (const [row, line] of exampleCode(part).split('\n').entries()) {
-      for (let col = 0; col < Math.max(1, line.length); col += width) {
-        const text = line.slice(col, col + width).replace(/\t/g, ' ');
-        rows.push({ text, part, row, col });
+      for (const { offset, text } of wrapLine(line, width)) {
+        rows.push({ text, part, row, offset });
       }
     }
   }
@@ -526,7 +528,7 @@ function referenceRows(entry, width, exampleCode) {
 function referenceIndex(rows, anchor) {
   if (anchor.row === undefined) return rows.findIndex(item => item.part === anchor.part);
   return rows.findLastIndex(item =>
-    item.part === anchor.part && item.row === anchor.row && item.col <= anchor.col);
+    item.part === anchor.part && item.row === anchor.row && item.offset <= anchor.offset);
 }
 
 function matchReference(entries, query, complete) {
@@ -711,7 +713,7 @@ async function main() {
     let strudel = await connectStrudel(browser, live, { ...callbacks, analysisHz: settings.analysisHz });
     let patternContext = await browser.newContext();
     screen = blessed.screen({
-      smartCSR: true, dockBorders: true, ignoreDockContrast: true, title: 'Strudel',
+      fullUnicode: true, smartCSR: true, dockBorders: true, ignoreDockContrast: true, title: 'Strudel',
     });
 
     const footerRows = 2;
@@ -719,8 +721,8 @@ async function main() {
     const minEditorRows = 5;
 
     // Draw horizontal rules in padding so side borders don't consume columns.
-    function createPane(label, options) {
-      const pane = blessed.box({
+    function createPane(label, options, Box = blessed.box) {
+      const pane = new Box({
         parent: screen, left: 0, right: 0, bottom: footerRows, wrap: false,
         padding: { top: 1, bottom: 1 }, ...options,
       });
@@ -734,7 +736,7 @@ async function main() {
       return pane;
     }
 
-    const editorPane = createPane(` ${file} `, { top: 0 });
+    const editorPane = createPane(` ${file} `, { top: 0 }, EditorPane);
     const killBuffer = { text: '' };
     const editorOptions = { settings, killBuffer, onComplete: prefix => void openHelp(prefix) };
     editor = new TerminalEditor(editorPane, editorOptions, initial);
@@ -915,12 +917,12 @@ async function main() {
       }
       const exportMenu = exportView.menu;
       if (exportMenu) {
-        const { fields, index, cursor } = exportMenu;
+        const { fields, index, offset } = exportMenu;
         exportBox.setText(fields.map((value, i) => {
           const label = `${fieldLabels[i]}: `;
           const width = Math.max(1, exportBox.width - exportBox.iwidth - label.length);
-          const left = Math.max(0, (i === index ? cursor : value.length) - width + 1);
-          if (i === index) exportMenu.x = label.length + cursor - left;
+          const left = Math.max(0, (i === index ? offset : value.length) - width + 1);
+          if (i === index) exportMenu.x = label.length + offset - left;
           return label + value.slice(left);
         }).join('\n'));
       }
@@ -1117,10 +1119,11 @@ async function main() {
       } else if (typeof fallback === 'number' && adjust) {
         menu.values[id] = clamp(Number(value) + step, minimumFor(id), maximumFor(id));
       } else if (!choices && typeof fallback !== 'boolean') {
-        if (key.name === 'backspace') menu.values[id] = String(value).slice(0, -1);
+        const text = String(value);
+        if (key.name === 'backspace') menu.values[id] = text.slice(0, previousOffset(text, text.length));
         else if (key.name === 'delete') menu.values[id] = '';
         else if (ch && (typeof fallback === 'number' ? /^\d$/.test(ch) : !/[\x00-\x1f\x7f-\x9f]/.test(ch))) {
-          menu.values[id] = (menu.editing === id ? String(value) : '') + ch;
+          menu.values[id] = (menu.editing === id ? text : '') + ch;
         } else return;
       } else return;
       showSettings(id === 'audioEngineTarget' && menu.values[id] === 'osc'
@@ -1191,7 +1194,7 @@ async function main() {
       const { source, subject } = activeSource();
       exportView.menu = {
         source, fields: [path, '0', '1', '48000', '1024', 'On'],
-        index: 0, cursor: path.length, replace: true, message: `Export current ${subject}. End cycle is exclusive.`,
+        index: 0, offset: path.length, replace: true, message: `Export current ${subject}. End cycle is exclusive.`,
       };
       enterView(exportView);
       screen.render();
@@ -1249,34 +1252,35 @@ async function main() {
         return;
       }
       if (menu.busy || key.meta) return;
-      const { fields, index, cursor } = menu;
+      const { fields, index, offset } = menu;
       const value = fields[index];
       if (key.name === 'enter') {
         menu.message = await submitExport(menu);
       } else if (['up', 'down', 'tab'].includes(key.name)) {
         const step = key.name === 'up' || key.shift ? -1 : 1;
         menu.index = (index + step + fields.length) % fields.length;
-        menu.cursor = fields[menu.index].length;
+        menu.offset = fields[menu.index].length;
         menu.replace = true;
       } else if (index === fields.length - 1) {
         if (['space', 'left', 'right'].includes(key.name)) {
           fields[index] = value === 'On' ? 'Off' : 'On';
-          menu.cursor = fields[index].length;
+          menu.offset = fields[index].length;
         }
       } else {
-        if (key.name === 'left') menu.cursor = Math.max(0, cursor - 1);
-        else if (key.name === 'right') menu.cursor = Math.min(value.length, cursor + 1);
-        else if (key.name === 'home') menu.cursor = 0;
-        else if (key.name === 'end') menu.cursor = value.length;
-        else if (key.name === 'backspace' && cursor) {
-          fields[index] = value.slice(0, cursor - 1) + value.slice(cursor);
-          menu.cursor--;
+        if (key.name === 'left') menu.offset = previousOffset(value, offset);
+        else if (key.name === 'right') menu.offset = nextOffset(value, offset);
+        else if (key.name === 'home') menu.offset = 0;
+        else if (key.name === 'end') menu.offset = value.length;
+        else if (key.name === 'backspace' && offset) {
+          menu.offset = previousOffset(value, offset);
+          fields[index] = value.slice(0, menu.offset) + value.slice(offset);
         } else if (key.name === 'delete') {
-          fields[index] = value.slice(0, cursor) + value.slice(cursor + 1);
+          fields[index] = value.slice(0, offset) + value.slice(nextOffset(value, offset));
         } else if (!key.ctrl && ch && !/[\x00-\x1f\x7f-\x9f]/.test(ch)) {
-          fields[index] = menu.replace ? ch : value.slice(0, cursor) + ch + value.slice(cursor);
-          menu.cursor = menu.replace ? ch.length : cursor + ch.length;
+          fields[index] = menu.replace ? ch : value.slice(0, offset) + ch + value.slice(offset);
+          menu.offset = menu.replace ? ch.length : offset + ch.length;
         } else return;
+        menu.offset = snapOffset(fields[index], menu.offset);
         menu.replace = false;
       }
       if (!quitting) screen.render();
@@ -1286,7 +1290,7 @@ async function main() {
       picker.list.on('keypress', (ch, key) => {
         const { menu } = picker;
         if (!menu || key.ctrl || key.meta || !accepts(menu, ch, key)) return;
-        if (key.name === 'backspace') menu.query = menu.query.slice(0, -1);
+        if (key.name === 'backspace') menu.query = menu.query.slice(0, previousOffset(menu.query, menu.query.length));
         else if (ch && !/[\x00-\x1f\x7f]/.test(ch)) menu.query += ch;
         else return;
         refresh();
@@ -1328,11 +1332,11 @@ async function main() {
         report('Example copied. Ctrl-Y to yank.');
       }
 
-      function createExample({ part, row, col }) {
-        const pane = blessed.box({
+      function createExample({ part, row, offset }) {
+        const pane = new EditorPane({
           parent: help.box, top: 1, left: 0, right: 0, bottom: 0, hidden: true, wrap: false,
         });
-        const editor = new TerminalEditor(pane, editorOptions, part.code, { row, col, top: help.list.childBase });
+        const editor = new TerminalEditor(pane, editorOptions, part.code, { row, offset, top: help.list.childBase });
         pane.key('M-w', copyExample);
         pane.key('escape', stopEditing);
         return { part, pane, editor };

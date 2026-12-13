@@ -59,6 +59,17 @@ changes, the choices are **Save and quit**, **Discard and quit**, and
 return to your previous view. Playback continues while you decide.
 **F6** still stops it.
 
+## Moving through text
+
+**Left**, **Right**, **Backspace**, and **Delete** operate on whole characters,
+including letters with combining accents. **Up** and **Down** remember the
+terminal column across lines. If that column falls inside a wide character or
+tab, the cursor lands at its start.
+
+In drafts and reference examples, a literal tab displays as four spaces.
+Saving or playing preserves the original tab and Unicode text. The **Tab**
+key still follows your completion and indentation settings.
+
 ## Cut and paste in the editor
 
 - **Ctrl-K** cuts to the end of the line. At the end of a line it cuts
