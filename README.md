@@ -94,7 +94,15 @@ place in the previous view. Pressing the same function key again leaves
 the view open. For example, press **F2** for sounds, **F10** for settings,
 then **Esc** to return to sounds with your filter intact.
 
-## Look up a function with F1 and Tab
+## Filtering lists
+
+When a list shows `Filter:`, start typing to narrow the results. The list
+updates as you type and ignores case. **Backspace** removes the last
+character. Keep pressing **Backspace** to clear the filter.
+
+Use **Up** and **Down** to move through matches.
+
+## Interactive function reference
 
 When you encounter a function you don't recognize, move the cursor onto
 its name and press **F1**. Try it on `gain` in the starter pattern. Use
@@ -102,10 +110,9 @@ its name and press **F1**. Try it on `gain` in the starter pattern. Use
 selected line.
 
 Press **Tab** to go from the documentation to the function index. **F1** opens
-the index directly if there's no known name at the cursor. Type `slow` to filter
-the list, choose an entry with **Up** or **Down**, and press **Enter** to read
-it. The index also finds aliases such as `sparsity` for `slow`. **Esc**
-returns you to your previous position.
+the index directly if there's no known name at the cursor. Try typing
+`slow` or its alias `sparsity` and press **Enter** to read the entry.
+**Esc** returns you to your previous position.
 The reference loads from strudel.cc on first use and stays available for
 the session.
 
@@ -150,8 +157,8 @@ The picker title shows where **Enter** will insert the sound or bank.
 your draft, press **Enter** on an example before **F2** to insert there.
 
 To try a new sound, put the cursor between the quotes in `s("")` and press
-**F2**. Type `_bd` to find a bass drum. Use **Up** and **Down** to select a
-sound and **Space** to preview it. You can hear the preview while your pattern
+**F2**. Type `_bd` to find bass drums. Press **Space** to preview the
+selected sound. You can hear the preview while your pattern
 keeps playing. Press **Enter** to insert the selected name at the cursor,
 then **F5** to play the result.
 
@@ -169,9 +176,7 @@ Here's the result applied to the rhythm from earlier.
 s("bd hh sd hh").bank("rolandtr808")
 ```
 
-In either list, **Backspace** edits the filter and **Page Up** and
-**Page Down** move by page. **Esc** closes the picker without
-inserting anything.
+In either list, **Page Up** and **Page Down** move by page.
 
 ## Adjust live controls with F4
 
@@ -211,11 +216,9 @@ Press **F7** to open **Patterns**. The picker starts on the Community Bakery's
 **Featured** feed. Press **Tab** once for **Latest**, twice for Strudel's
 **Examples**, or three times for **Local**.
 The Local tab lists `.strudel` files in the same directory as the open file.
-Type part of a filename to filter the list.
 
-Use **Up** and **Down** to browse. On web tabs, type a title, author, or tag to
-filter the current page. **Backspace** edits the filter. **Page Up** and
-**Page Down** change pages. To keep following the drum example, press
+On web tabs, **Page Up** and **Page Down** change pages.
+To keep following the drum example, press
 **Esc** to return to your draft.
 
 To try a pattern instead, press **Enter** to open it. If you have unsaved edits,
