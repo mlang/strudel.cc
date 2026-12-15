@@ -388,6 +388,8 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onP
     },
 
     async soundCatalog() {
+      // The editor can appear before Strudel has installed the sound API.
+      await page.waitForFunction(() => typeof window.getSound === 'function', null, { timeout: 15000 });
       if (!await soundsTab.isVisible()) {
         await page.getByRole('button', { name: 'sounds', exact: true }).click();
       }
@@ -395,11 +397,16 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onP
       const bankBySound = new Map();
       for (const category of ['samples', 'drums', 'synths', 'wavetables', 'user']) {
         await soundsTab.locator(`button#${category}`).click();
-        for (const text of await soundRows.allTextContents()) {
-          const label = text.trim();
+        const entries = await soundRows.evaluateAll(rows => rows.map(row => {
+          const label = row.textContent.trim();
           const name = label.replace(/\(\d+\)$/, '');
+          // The web label can count pitches instead of selectable sample indices.
+          const samples = window.getSound(name)?.data?.samples;
+          return { name, label, count: Array.isArray(samples) ? samples.length : 0 };
+        }));
+        for (const { name, label, count } of entries) {
           if (!name || /[\x00-\x1f\x7f]/.test(name)) continue;
-          previews.set(name, { category, label });
+          previews.set(name, { category, label, count });
           const separator = name.lastIndexOf('_');
           if (category === 'drums' && separator > 0) bankBySound.set(name, name.slice(0, separator));
         }
@@ -409,7 +416,20 @@ async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onP
       return { sounds: [...previews.keys()].sort(byName), banks: [...banks].sort(byName), bankBySound, previews };
     },
 
-    async previewSound({ category, label }) {
+    async previewSound(name, { category, label, count, variant = 0 }) {
+      if (count > 1) {
+        // Trigger the selected index independently of the running pattern.
+        return page.evaluate(async ({ s, n }) => {
+          const sound = window.getSound(s);
+          const value = { s, n, clip: 1, release: 0.5, sustain: 1, duration: 0.5 };
+          // Load before scheduling so a cold cache doesn't miss the onset.
+          await window.getSampleBuffer(value, sound.data.samples);
+          const start = window.getAudioContext().currentTime + 0.05;
+          const voice = await sound.onTrigger(start, value, () => voice.node.disconnect());
+          if (!voice?.node) throw new Error(`Cannot preview ${s}:${n}`);
+          window.connectToDestination(voice.node);
+        }, { s: name, n: variant });
+      }
       await soundsTab.locator(`button#${category}`).click();
       const row = soundRows.and(soundsTab.getByText(label, { exact: true }));
       await row.click({ delay: 350 });
@@ -1460,8 +1480,8 @@ async function main() {
         ? ' Space Devices | ←/→ Change | ↑/↓ Field | Enter Save | Esc Cancel'
         : ' ↑/↓ Field | ←/→ or Space Change | Type value | Enter Save | Esc Cancel';
       if (view === sounds) {
-        const preview = sounds.menu.view === 'sounds' ? ' | Space Preview' : '';
-        return ` Tab View | Type to filter | ↑/↓${preview} | Enter Insert | F6 Stop | Esc`;
+        const preview = sounds.menu.view === 'sounds' ? ' | ←/→ Variant | Space Preview' : '';
+        return ` Tab View | Filter${preview} | Enter Insert | F6 Stop | Esc`;
       }
       if (view === patterns) {
         const { busy, replacement, feed } = patterns.menu;
@@ -1822,6 +1842,14 @@ async function main() {
       });
     }
     bindPaging(sounds.list);
+    for (const picker of [sounds, patterns]) {
+      picker.list.key(['home', 'end'], (_, key) => {
+        const { list, menu } = picker;
+        if (menu.busy || menu.replacement || !menu.matches.length) return;
+        list.select(key.name === 'home' ? 0 : menu.matches.length - 1);
+        screen.render();
+      });
+    }
     screen.on('resize', () => {
       for (const view of views) view.resize?.();
     });
@@ -1975,6 +2003,16 @@ async function main() {
       help.refresh();
     }
 
+    function soundToken(name) {
+      const { variant } = sounds.menu.catalog.previews.get(name);
+      return variant === undefined ? name : `${name}:${variant}`;
+    }
+
+    function soundRow(name) {
+      const { count } = sounds.menu.catalog.previews.get(name);
+      return count > 1 ? `${soundToken(name)} (${count})` : name;
+    }
+
     function filterSounds(anchor) {
       const { menu } = sounds;
       const banks = menu.view === 'banks';
@@ -1988,8 +2026,8 @@ async function main() {
       const destination = menu.target === editor ? 'draft' : 'example';
       sounds.box.setLabel(` Insert into ${destination} | ${tabs} `);
       const index = anchor ? menu.matches.findIndex(name => name.localeCompare(anchor) >= 0) : 0;
-      const rows = menu.matches.length ? menu.matches : [emptyMessage];
-      sounds.show(`Filter: ${menu.query}`, rows, index < 0 ? rows.length - 1 : index);
+      const rows = banks ? menu.matches : menu.matches.map(soundRow);
+      sounds.show(`Filter: ${menu.query}`, rows.length ? rows : [emptyMessage], index < 0 ? rows.length - 1 : index);
     }
 
     function openSounds() {
@@ -2017,14 +2055,27 @@ async function main() {
       });
     }
 
+    sounds.list.key(['left', 'right'], (_, key) => {
+      const { menu, list } = sounds;
+      const name = menu.matches[list.selected];
+      if (menu.view !== 'sounds' || !name) return;
+      const preview = menu.catalog.previews.get(name);
+      const { count, variant = 0 } = preview;
+      if (count < 2) return;
+      const step = key.name === 'left' ? -1 : 1;
+      preview.variant = (variant + step + count) % count;
+      list.setItem(list.selected, soundRow(name));
+      screen.render();
+    });
     sounds.list.key('space', () => {
       const { menu } = sounds;
       const name = menu.matches[sounds.list.selected];
       if (menu.view !== 'sounds' || !name || menu.previewing) return;
+      const preview = { ...menu.catalog.previews.get(name) };
       menu.previewing = true;
       run(async () => {
         try {
-          if (sounds.menu === menu) await strudel.previewSound(menu.catalog.previews.get(name));
+          if (sounds.menu === menu) await strudel.previewSound(name, preview);
         } finally {
           menu.previewing = false;
         }
@@ -2052,7 +2103,8 @@ async function main() {
     sounds.list.on('select', (_, index) => {
       const name = sounds.menu.matches[index];
       if (!name) return;
-      sounds.menu.target.insertText(name);
+      const { menu } = sounds;
+      menu.target.insertText(menu.view === 'sounds' ? soundToken(name) : name);
       sounds.close();
     });
 

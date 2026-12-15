@@ -166,6 +166,16 @@ then **F5** to play the result.
 s("rolandtr808_bd")
 ```
 
+For sounds with several samples, **Left** and **Right** cycle through the
+variants. The number in parentheses is the total number of variants.
+Try filtering for `agogo`. Press **Right** once to select
+`agogo:1 (5)`, then **Space** to preview it. Strudel numbers samples
+from zero, so **Enter** inserts `agogo:1` for the second sample.
+
+Without using **Left** or **Right**, **Enter** inserts just the sound name.
+To explicitly select sample zero, move away from it and back. The picker
+remembers your choice for each sound until you close it.
+
 You can also choose a whole drum bank. In the picker, **Tab** moves from a drum
 sound to its bank, or from a bank to its first sound. To use the same kit for
 several sounds, put the cursor inside the empty quotes in `.bank("")`, press
@@ -176,7 +186,8 @@ Here's the result applied to the rhythm from earlier.
 s("bd hh sd hh").bank("rolandtr808")
 ```
 
-In either list, **Page Up** and **Page Down** move by page.
+In either list, **Home** and **End** jump to the first and last matches.
+**Page Up** and **Page Down** move by page.
 
 ## Adjust live controls with F4
 
@@ -217,7 +228,8 @@ Press **F7** to open **Patterns**. The picker starts on the Community Bakery's
 **Examples**, or three times for **Local**.
 The Local tab lists `.strudel` files in the same directory as the open file.
 
-On web tabs, **Page Up** and **Page Down** change pages.
+**Home** and **End** jump to the first and last matches in the local list
+or on the current web page. **Page Up** and **Page Down** change web pages.
 To keep following the drum example, press
 **Esc** to return to your draft.
 
