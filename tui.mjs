@@ -472,12 +472,14 @@ function parseReference(headings) {
     const clean = text => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, ' ').trim();
     const name = clean(heading.innerText);
     const names = [name], parts = [{ text: name }];
+    let section = '';
     let number = 0;
     function addPart(node) {
-      if (node.nodeName === 'PRE') {
+      const canHaveExamples = !section || section === 'Examples';
+      if (canHaveExamples && node.nodeName === 'PRE') {
         const code = node.textContent.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ');
         if (code.trim()) parts.push({ number: ++number, code });
-      } else if (node.querySelector?.('pre')) {
+      } else if (canHaveExamples && node.querySelector?.('pre')) {
         for (const child of node.childNodes) addPart(child);
       } else {
         const text = clean(node.innerText ?? node.textContent);
@@ -485,7 +487,7 @@ function parseReference(headings) {
         if (text.startsWith('Synonyms:')) {
           names.push(...text.slice(9).trim().split(/,\s*/));
           parts[0].text += '\n' + text;
-        } else if (node.nodeName === 'UL' && parts.at(-1).text === 'Arguments') {
+        } else if (section && parts.at(-1).text === section) {
           parts.at(-1).text += '\n' + text;
         } else {
           parts.push({ text });
@@ -493,6 +495,12 @@ function parseReference(headings) {
       }
     }
     for (let node = heading.nextElementSibling; node && node.tagName !== 'H2'; node = node.nextElementSibling) {
+      // Syntax, Arguments and Returns also use <pre>. Some entries (all, each)
+      // include runnable snippets in the description before the first section.
+      if (node.tagName === 'H4') {
+        section = clean(node.innerText);
+        if (section === 'Examples') continue;
+      }
       addPart(node);
     }
     return { names, parts };
