@@ -32,15 +32,15 @@ const fields = [
   ['highlight', 'Highlight active line', false],
   ['matching', 'Report matching brackets', false],
   ['complete', 'Tab completes function names', true],
-  ['logRows', 'Log height (rows)', 5],
+  ['consoleRows', 'Console height (rows)', 5],
   ['analysisHz', 'Analysis updates per second (0–20)', 4],
-  ['zen', 'Zen mode (hide log and hints)', false],
+  ['zen', 'Zen mode (hide console and hints)', false],
 ];
 
 const defaults = Object.fromEntries(fields.map(([key, , value]) => [key, value]));
 
 function minimumFor(key) {
-  return key === 'logRows' || key === 'analysisHz' ? 0 : 1;
+  return key === 'consoleRows' || key === 'analysisHz' ? 0 : 1;
 }
 
 function maximumFor(key) {
@@ -263,13 +263,13 @@ function installAnalysis(rate) {
   };
 }
 
-async function connectStrudel(browser, config, { onLog, onAnalysis, onError, onPlaybackChange, analysisHz }) {
+async function connectStrudel(browser, config, { onConsoleMessage, onAnalysis, onError, onPlaybackChange, analysisHz }) {
   const page = await browser.newPage();
   await configurePage(page, config);
-  await page.exposeFunction('tuiAppendLog', onLog);
+  await page.exposeFunction('tuiAppendConsoleMessage', onConsoleMessage);
   await page.addInitScript(() => {
     document.addEventListener('strudel.log', ({ detail }) => {
-      void window.tuiAppendLog(String(detail.message));
+      void window.tuiAppendConsoleMessage(String(detail.message));
     });
   });
   await page.goto(origin, { waitUntil: 'domcontentloaded' });
@@ -1211,26 +1211,26 @@ async function main() {
   let browser = await launchBrowser(output);
 
   let screen, editor;
-  const logLines = [];
-  const maxLogLines = 500;
-  let logTop = null;
+  const consoleLines = [];
+  const maxConsoleLines = 500;
+  let consoleTop = null;
 
   try {
-    function appendLog(message) {
-      const newLines = stripVTControlCharacters(message).split(/\r\n?|\n/).slice(-maxLogLines);
+    function appendConsoleMessage(message) {
+      const newLines = stripVTControlCharacters(message).split(/\r\n?|\n/).slice(-maxConsoleLines);
       for (const line of newLines) {
-        logLines.push(line.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+        consoleLines.push(line.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
       }
-      const excess = logLines.length - maxLogLines;
+      const excess = consoleLines.length - maxConsoleLines;
       if (excess > 0) {
-        logLines.splice(0, excess);
-        if (logTop !== null) logTop = Math.max(0, logTop - excess);
+        consoleLines.splice(0, excess);
+        if (consoleTop !== null) consoleTop = Math.max(0, consoleTop - excess);
       }
       screen?.render();
     }
     let playing = false, quitting = false, evalError = '';
     const callbacks = {
-      onLog: appendLog,
+      onConsoleMessage: appendConsoleMessage,
       onAnalysis: updateAnalysis,
       onError(source, message) {
         if (source !== browser || quitting) return;
@@ -1279,7 +1279,7 @@ async function main() {
 
     const controls = createPane(' Live controls ', { height: controlRows, keys: true, hidden: true });
     const analysis = createPane(' Analysis ', { hidden: true });
-    const log = createPane(' Strudel log | PgUp/PgDn ', { height: settings.logRows + 2 });
+    const consolePane = createPane(' Console | PgUp/PgDn ', { height: settings.consoleRows + 2 });
 
     const views = [];
     const currentView = () => views.at(-1);
@@ -1401,7 +1401,7 @@ async function main() {
       screen.render();
     }
 
-    let visibleLogRows = 0;
+    let visibleConsoleRows = 0;
     let values = [], selected = 0, controlCursorX = 0;
     let lastStatus = `${startupWarning ?? 'Editing draft.'} F12 or Ctrl-Q to quit.`;
     let reference, referenceRequest;
@@ -1409,14 +1409,14 @@ async function main() {
 
     screen.on('prerender', () => {
       const liveRows = controls.hidden ? 0 : controlRows - 1;
-      const logBorderRows = log.iheight - 1;
+      const consoleBorderRows = consolePane.iheight - 1;
       const space = screen.height - footerRows - liveRows - minEditorRows;
       const count = clamp(space - 1, 0, analysisLines.length);
       const analysisRows = count ? count + 1 : 0;
-      const available = space - analysisRows - logBorderRows;
-      visibleLogRows = settings.zen ? 0 : clamp(available, 0, settings.logRows);
-      const logSpace = visibleLogRows ? visibleLogRows + logBorderRows : 0;
-      analysis.bottom = footerRows + logSpace;
+      const available = space - analysisRows - consoleBorderRows;
+      visibleConsoleRows = settings.zen ? 0 : clamp(available, 0, settings.consoleRows);
+      const consoleSpace = visibleConsoleRows ? visibleConsoleRows + consoleBorderRows : 0;
+      analysis.bottom = footerRows + consoleSpace;
       if (count) {
         analysis.height = count + analysis.iheight;
         const text = analysisLines.slice(0, count).join('\n');
@@ -1429,16 +1429,16 @@ async function main() {
       editorPane.bottom = paneBottom + liveRows;
       controls.bottom = currentView() === controlView && views.length > 1 ? footerRows : paneBottom;
 
-      if (visibleLogRows) {
-        log.show();
-        log.height = visibleLogRows + log.iheight;
-        const latest = Math.max(0, logLines.length - visibleLogRows);
-        if (logTop !== null && logTop >= latest) logTop = null;
-        const start = logTop ?? latest;
-        const text = logLines.slice(start, start + visibleLogRows).join('\n');
-        if (log.content !== text) log.setText(text);
+      if (visibleConsoleRows) {
+        consolePane.show();
+        consolePane.height = visibleConsoleRows + consolePane.iheight;
+        const latest = Math.max(0, consoleLines.length - visibleConsoleRows);
+        if (consoleTop !== null && consoleTop >= latest) consoleTop = null;
+        const start = consoleTop ?? latest;
+        const text = consoleLines.slice(start, start + visibleConsoleRows).join('\n');
+        if (consolePane.content !== text) consolePane.setText(text);
       } else {
-        log.hide();
+        consolePane.hide();
       }
 
       editor.paint();
@@ -2262,11 +2262,11 @@ async function main() {
 
     for (const pane of [editorPane, controls]) {
       pane.key(['pageup', 'pagedown'], (_, key) => {
-        if (!visibleLogRows) return;
-        const latest = Math.max(0, logLines.length - visibleLogRows);
-        const step = key.name === 'pageup' ? -visibleLogRows : visibleLogRows;
-        const start = clamp((logTop ?? latest) + step, 0, latest);
-        logTop = start === latest ? null : start;
+        if (!visibleConsoleRows) return;
+        const latest = Math.max(0, consoleLines.length - visibleConsoleRows);
+        const step = key.name === 'pageup' ? -visibleConsoleRows : visibleConsoleRows;
+        const start = clamp((consoleTop ?? latest) + step, 0, latest);
+        consoleTop = start === latest ? null : start;
         screen.render();
       });
       pane.key('C-s', () => {

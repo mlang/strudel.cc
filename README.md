@@ -45,8 +45,8 @@ the error line starts with **Still playing**.
 Press **F6** to stop. **Ctrl-S** saves the draft to disk. You can play
 without saving and save without playing.
 
-If something goes wrong, check the status line and the Strudel log below
-the editor. **Page Up** and **Page Down** scroll through the log.
+If something goes wrong, check the status line and the Console below
+the editor. **Page Up** and **Page Down** scroll through the console.
 
 ## Quit with F12 or Ctrl-Q
 
@@ -333,7 +333,7 @@ changes alone keep playback running.
 - **Analysis updates per second** defaults to 4. Choose a whole number from
   1 to 20, or 0 to turn metering off. Saving a new rate takes effect during
   playback. The meter samples at 20 Hz whenever enabled.
-- **Log height (rows)** defaults to 5. Type a number or use **Left** and
-  **Right** to adjust it. Set it to 0 to hide the log and keep the shortcut
-  hints. The log shrinks when space is tight and grows back as space allows.
-- **Zen mode** hides the log and editor hints. **F10** still opens Settings.
+- **Console height (rows)** defaults to 5. Type a number or use **Left** and
+  **Right** to adjust it. Set it to 0 to hide the console and keep the shortcut
+  hints. The console shrinks when space is tight and grows back as space allows.
+- **Zen mode** hides the console and editor hints. **F10** still opens Settings.
